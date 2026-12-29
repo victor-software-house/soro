@@ -27,11 +27,11 @@ clap = { version = "4.6.10", default-features = false, features = [
   "env",
   "error-context",
 ] }
-ctl-core = { version = "=0.9.0-rc.27", default-features = false }
-ctl-fixture = { version = "=0.9.0-rc.27", default-features = false }
-ctl-forge = { version = "=0.9.0-rc.27", default-features = false }
-ctl-git = { version = "=0.9.0-rc.27", default-features = false }
-ctl-input = { version = "=0.9.0-rc.27", default-features = false }
+ctl-core = { version = "=0.9.0-rc.28", default-features = false }
+ctl-fixture = { version = "=0.9.0-rc.28", default-features = false }
+ctl-forge = { version = "=0.9.0-rc.28", default-features = false }
+ctl-git = { version = "=0.9.0-rc.28", default-features = false }
+ctl-input = { version = "=0.9.0-rc.28", default-features = false }
 globset = { version = "0.4.22", default-features = false }
 insta = { version = "=1.49.0", default-features = false }
 mimalloc = { version = "0.1.52", default-features = false }
