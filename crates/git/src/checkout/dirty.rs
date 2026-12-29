@@ -47,14 +47,16 @@ enum EntryTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextPolicy {
     Binary,
-    NormalizeCrlf,
+    AutoText,
+    ForceText,
     Unspecified,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttrPolicy {
     Binary,
-    NormalizeCrlf,
+    AutoText,
+    ForceText,
     ExternalFilter,
 }
 
@@ -301,7 +303,11 @@ fn file_blob_differs(
     }
     match policy {
         Some(AttrPolicy::Binary | AttrPolicy::ExternalFilter) => Ok(true),
-        Some(AttrPolicy::NormalizeCrlf) => {
+        Some(AttrPolicy::ForceText) => {
+            let normalized = normalize_crlf_bytes(&data);
+            Ok(hash_blob(ctx.repo, &normalized, tracked.oid)? != tracked.oid)
+        }
+        Some(AttrPolicy::AutoText) => {
             if data.contains(&0) {
                 Ok(true)
             } else {
@@ -639,7 +645,8 @@ fn parse_attr_updates<'a>(
         match token {
             "binary" | "-text" => text = Some(TextPolicy::Binary),
             "!text" => text = Some(TextPolicy::Unspecified),
-            "text" | "text=auto" => text = Some(TextPolicy::NormalizeCrlf),
+            "text" => text = Some(TextPolicy::ForceText),
+            "text=auto" => text = Some(TextPolicy::AutoText),
             "eol=crlf" | "eol=lf" => eol = Some(true),
             "-eol" | "!eol" => eol = Some(false),
             "-filter" | "!filter" => filter = Some(false),
@@ -679,8 +686,9 @@ fn resolve_attr_policy(
     } else {
         match text {
             TextPolicy::Binary => Some(AttrPolicy::Binary),
-            TextPolicy::NormalizeCrlf => Some(AttrPolicy::NormalizeCrlf),
-            TextPolicy::Unspecified => eol.then_some(AttrPolicy::NormalizeCrlf),
+            TextPolicy::AutoText => Some(AttrPolicy::AutoText),
+            TextPolicy::ForceText => Some(AttrPolicy::ForceText),
+            TextPolicy::Unspecified => eol.then_some(AttrPolicy::ForceText),
         }
     }
 }

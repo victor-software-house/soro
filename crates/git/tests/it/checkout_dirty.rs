@@ -6,8 +6,8 @@ use ctl_fixture::fixture;
 use rstest::rstest;
 use soro_core::CheckoutMode;
 use soro_git::{
-    CheckoutSpec, GitError, GitmodulesEntry, gix, head_commit_hex, is_worktree_dirty,
-    parse_gitmodules, prepare_checkout, render_gitmodules,
+    CheckoutOutcome, CheckoutSpec, GitError, GitmodulesEntry, gix, head_commit_hex,
+    is_worktree_dirty, parse_gitmodules, prepare_checkout, render_gitmodules,
 };
 
 #[cfg(unix)]
@@ -290,6 +290,42 @@ fn dirty_check_detects_missing_tracked_file_and_ignored_parent_with_tracked_chil
         is_worktree_dirty(&repo).expect("missing tracked file detected"),
         "deleted tracked file makes repo dirty"
     );
+
+    let sub_dir = dir.path().join("submod-checkout");
+    let sub_out = prepare_checkout(
+        &CheckoutSpec::builder()
+            .target_dir(&sub_dir)
+            .remote_url("https://github.com/acme/sub.git")
+            .mode(CheckoutMode::Submodule)
+            .branch("main")
+            .build(),
+    )
+    .expect("submodule init succeeds");
+    assert_eq!(
+        sub_out,
+        CheckoutOutcome::Initialized {
+            path: sub_dir.clone(),
+            mode: CheckoutMode::Submodule,
+        },
+        "submodule checkout initialized"
+    );
+    let sub_ready = prepare_checkout(
+        &CheckoutSpec::builder()
+            .target_dir(&sub_dir)
+            .remote_url("https://github.com/acme/sub.git")
+            .mode(CheckoutMode::Submodule)
+            .branch("main")
+            .build(),
+    )
+    .expect("submodule ready succeeds");
+    assert_eq!(
+        sub_ready,
+        CheckoutOutcome::Ready {
+            path: sub_dir,
+            mode: CheckoutMode::Submodule,
+        },
+        "submodule checkout ready on second pass"
+    );
 }
 
 #[cfg(feature = "push")]
@@ -396,5 +432,44 @@ mod push_edge_cases {
         .expect_err("ng delete returns protocol error");
         assert_eq!(ng_err.code(), "soro.git.protocol", "ng delete code");
         let _ = repeat_n('a', 40).collect::<String>();
+    }
+
+    #[tokio::test]
+    async fn rejects_non_200_receive_pack_advertisement() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/acme/denied.git/info/refs"))
+            .and(query_param("service", "git-receive-pack"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("forbidden"))
+            .mount(&server)
+            .await;
+
+        let dir = temp_workspace();
+        let denied_remote = format!("{}/acme/denied.git", server.uri());
+        let repo_path2 = dir.path().join("repo2.git");
+        let repo2 = gix::init_bare(&repo_path2).expect("init bare 2");
+        let commit_hex2 = write_commit(&repo2, None, "c2").to_string();
+        let denied_err = spawn_blocking(move || {
+            let repo = gix::open(&repo_path2).expect("open bare 2");
+            let auth = HttpAuth::bearer("tok2");
+            let allowed = AllowedHosts::new(["127.0.0.1"]).allow_insecure_loopback_http();
+            let ctx = MirrorPushContext::builder()
+                .repo(&repo)
+                .remote_url(&denied_remote)
+                .auth(&auth)
+                .allowed_hosts(&allowed)
+                .build();
+            execute_ref_action(
+                &ctx,
+                &SyncAction::PruneRef {
+                    ref_name: "refs/heads/x".to_owned(),
+                    old_oid: commit_hex2,
+                },
+            )
+        })
+        .await
+        .expect("join")
+        .expect_err("403 receive-pack fails");
+        assert_eq!(denied_err.code(), "soro.git.http_status", "403 status code");
     }
 }
