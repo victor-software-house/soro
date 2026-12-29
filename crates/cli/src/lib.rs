@@ -42,7 +42,6 @@ pub fn build_app() -> App<Cli> {
 }
 
 /// Runs `soro` against process arguments.
-#[must_use]
 pub fn run() -> ExitCode {
     build_app().run(execute)
 }
