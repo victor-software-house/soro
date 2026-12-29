@@ -284,27 +284,23 @@ fn entry_differs(
     }
 }
 
-const BINARY_SNIFF_LIMIT: usize = 8000;
-
-/// Checks if the first 8000 bytes look binary, matching Git.
+/// Checks if `data` looks binary, matching Git's `convert.c` stats.
 fn looks_binary(data: &[u8]) -> bool {
-    let limit = data.len().min(BINARY_SNIFF_LIMIT);
-    let sample = data.get(..limit).unwrap_or(data);
     let mut printable = 0_usize;
     let mut nonprintable = 0_usize;
     let mut idx = 0_usize;
-    while let Some(&byte) = sample.get(idx) {
+    while let Some(&byte) = data.get(idx) {
         match byte {
             0 => return true,
             b'\r' => {
                 if data.get(idx + 1) == Some(&b'\n') {
-                    printable += 1;
                     idx += 2;
                     continue;
                 }
                 return true;
             }
-            b'\n' | b'\t' | 0x08 | 0x0c | 0x1b => {
+            b'\n' => {}
+            b'\t' | 0x08 | 0x0c | 0x1b => {
                 printable += 1;
             }
             0x1a if idx + 1 == data.len() => {}

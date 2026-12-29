@@ -540,4 +540,60 @@ mod github_edge_cases {
             "vanished rename yields Deleted"
         );
     }
+
+    #[tokio::test]
+    async fn provision_mirror_covers_internal_public_and_api_errors() {
+        let server = MockServer::start().await;
+        let (client, _) = test_client(&server, "");
+        let empty = BTreeMap::new();
+
+        Mock::given(method("POST"))
+            .and(path("/orgs/acme/repos"))
+            .and(body_string_contains(r#""visibility":"internal""#))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 1 })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/repos/acme/int-mirror/actions/permissions"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("forbidden"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = provision_mirror(
+            &client,
+            &MirrorSetupRequest::builder()
+                .org("acme")
+                .repo("int-mirror")
+                .visibility(MirrorVisibility::Internal)
+                .create_repo()
+                .actions_change(ActionsChange::Enable)
+                .custom_properties(&empty)
+                .build(),
+        )
+        .await
+        .expect_err("actions 403 fails");
+        assert_eq!(err.code(), "soro.forge.github", "actions error code");
+
+        Mock::given(method("POST"))
+            .and(path("/orgs/acme/repos"))
+            .and(body_string_contains(r#""visibility":"public""#))
+            .respond_with(ResponseTemplate::new(422).set_body_string("taken"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let create_err = provision_mirror(
+            &client,
+            &MirrorSetupRequest::builder()
+                .org("acme")
+                .repo("pub-mirror")
+                .visibility(MirrorVisibility::Public)
+                .create_repo()
+                .custom_properties(&empty)
+                .build(),
+        )
+        .await
+        .expect_err("create 422 fails");
+        assert_eq!(create_err.code(), "soro.forge.github", "create error code");
+    }
 }

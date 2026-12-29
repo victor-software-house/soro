@@ -652,10 +652,11 @@ mod github_tests {
 
         Mock::given(method("POST"))
             .and(path("/graphql"))
-            .and(body_string_contains(r#"after: "c1""#))
+            .and(body_string_contains("releaseAssets(first: 100, after:"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "data": { "repository": { "release": {} } }
             })))
+            .expect(1)
             .mount(&server)
             .await;
 
