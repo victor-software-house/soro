@@ -2,7 +2,10 @@
 
 mod wire;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    slice,
+};
 
 use bok::Builder;
 use ctl_forge::github::{GitHubClient, GitHubError};
@@ -189,7 +192,7 @@ async fn follow_id_or_deleted(
                 repo: new_repo,
                 ..target.clone()
             };
-            let mut single = execute_chunk(client, &[renamed_target.clone()]).await?;
+            let mut single = execute_chunk(client, slice::from_ref(&renamed_target)).await?;
             let Some(node_opt) = single.remove("r0") else {
                 return Err(ForgeError::GitHub(GitHubError::Decode {
                     operation: "probe_github_batch",
@@ -364,18 +367,14 @@ fn build_found_probe(
     let mut releases = BTreeMap::new();
     if let Some(conn) = node.releases.as_ref() {
         for rel in conn.nodes.iter().flatten() {
-            let assets: BTreeSet<String> = rel
-                .release_assets
-                .as_ref()
-                .map(|list| {
-                    list.nodes
-                        .iter()
-                        .flatten()
-                        .filter(|asset| asset_matcher.is_match(&asset.name))
-                        .map(|asset| asset.name.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let assets: BTreeSet<String> = rel.release_assets.as_ref().map_or_default(|list| {
+                list.nodes
+                    .iter()
+                    .flatten()
+                    .filter(|asset| asset_matcher.is_match(&asset.name))
+                    .map(|asset| asset.name.clone())
+                    .collect()
+            });
             releases.insert(rel.tag_name.clone(), assets);
         }
     }

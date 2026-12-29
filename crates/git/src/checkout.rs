@@ -98,7 +98,7 @@ pub fn is_ancestor(
 /// status fails.
 pub fn is_worktree_dirty(repo_path: &Path) -> Result<bool, GitError> {
     let repo = open_repo(repo_path)?;
-    let Some(work_dir) = (!repo.is_bare()).then(|| repo.work_dir()).flatten() else {
+    let Some(work_dir) = (!repo.is_bare()).then(|| repo.workdir()).flatten() else {
         return Ok(false);
     };
     let index = repo.index_or_empty().map_err(|err| GitError::Object {
@@ -155,7 +155,7 @@ fn is_file_modified_or_untracked(
 /// Returns [`GitError::Object`] if `repo_path` is not a valid Git repo.
 pub fn head_commit_hex(repo_path: &Path) -> Result<Option<String>, GitError> {
     let repo = open_repo(repo_path)?;
-    Ok(ctl_git::head_oid(&repo).ok())
+    Ok(ctl_git::head_oid(&repo).ok().map(|oid| oid.to_string()))
 }
 
 /// Prepares a local checkout directory according to `spec.mode`.
