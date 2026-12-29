@@ -5,12 +5,43 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
+pub mod cache;
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+pub mod client;
 pub mod error;
+pub mod protocol;
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
+pub mod server;
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
+pub mod service;
 
 pub use soro_core::CoreError;
-pub use unixd::{Limits, Protocol};
+pub use unixd::{Lifecycle, Limits, PeerPolicy, Protocol};
 
-pub use crate::error::DaemonError;
+#[cfg(feature = "server")]
+pub use crate::cache::WarmStore;
+#[cfg(feature = "client")]
+pub use crate::client::DaemonClient;
+pub use crate::{
+    error::DaemonError,
+    protocol::{
+        DaemonRequest, DaemonResponse, DaemonStatus, PrePushCheckResult, WarmEntry,
+        lifecycle_from_config, limits_from_config,
+    },
+};
+#[cfg(feature = "server")]
+pub use crate::{
+    server::{BoundDaemon, DaemonServerConfig},
+    service::{
+        ServiceSpec, SystemdUnits, install_options_from_spec, install_service,
+        render_launchd_plist, render_systemd_units, soro_service, uninstall_service,
+    },
+};
 
 /// Current message format version spoken by `soro` and `soro-daemon`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -19,18 +50,4 @@ pub const PROTOCOL_VERSION: u32 = 1;
 #[must_use]
 pub const fn protocol() -> Protocol {
     Protocol::new(PROTOCOL_VERSION)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{DaemonError, PROTOCOL_VERSION, protocol};
-
-    #[test]
-    fn protocol_and_daemon_error_metadata() {
-        assert_eq!(protocol().get(), PROTOCOL_VERSION, "protocol version");
-        let err = DaemonError::Unavailable {
-            reason: "socket closed".to_owned(),
-        };
-        assert_eq!(err.code(), "soro.daemon.unavailable", "daemon error code");
-    }
 }

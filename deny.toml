@@ -66,7 +66,7 @@ deny = [
     { crate = "unixd-os", wrappers = ["unixd", "unixd-cache", "unixd-protocol", "unixd-service", "unixd-tokio"], reason = "OS socket and flock helpers stay isolated behind unixd" },
     { crate = "unixd-cache", wrappers = ["unixd"], reason = "daemon cache stays isolated behind unixd" },
     { crate = "unixd-service", wrappers = ["unixd"], reason = "launchd and systemd service rendering stays isolated behind unixd" },
-    { crate = "tokio", wrappers = ["reqwest", "hyper", "hyper-rustls", "hyper-util", "h2", "js-sys", "tokio-rustls", "tokio-util", "tower", "unixd-tokio", "deadpool", "wiremock", "soro-git", "soro-forge", "soro-sdk"], reason = "soro-core stays synchronous; tokio stays isolated to transport, daemon, and SDK task crates" },
+    { crate = "tokio", wrappers = ["reqwest", "hyper", "hyper-rustls", "hyper-util", "h2", "js-sys", "tokio-rustls", "tokio-util", "tower", "unixd-tokio", "deadpool", "wiremock", "soro-git", "soro-forge", "soro-sdk", "soro-daemon"], reason = "soro-core stays synchronous; tokio stays isolated to transport, daemon, and SDK task crates" },
 ]
 skip = [
     { crate = "hashbrown@0.16", reason = "clru 0.6.3 (via gix 0.91.0) requires hashbrown 0.16 while indexmap requires 0.17" },

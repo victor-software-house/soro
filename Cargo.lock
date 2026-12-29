@@ -3151,8 +3151,14 @@ dependencies = [
 name = "soro-daemon"
 version = "0.0.0"
 dependencies = [
+ "bok",
+ "insta",
+ "rstest",
+ "serde",
  "soro-core",
+ "tempfile",
  "thiserror 2.0.27",
+ "tokio",
  "unixd",
 ]
 

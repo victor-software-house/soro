@@ -1,0 +1,49 @@
+---
+source: crates/daemon/tests/it/daemon_ops.rs
+expression: plist
+---
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>soro-v1</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/soro</string>
+		<string>daemon</string>
+		<string>start</string>
+	</array>
+	<key>Sockets</key>
+	<dict>
+		<key>Listener</key>
+		<dict>
+			<key>SockFamily</key>
+			<string>Unix</string>
+			<key>SockPathName</key>
+			<string>/run/user/1000/soro/soro-v1.sock</string>
+			<key>SockPathMode</key>
+			<integer>384</integer>
+		</dict>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>1</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>EnablePressuredExit</key>
+	<true/>
+	<key>EnableTransactions</key>
+	<true/>
+	<key>WorkingDirectory</key>
+	<string>/workspace</string>
+	<key>StandardOutPath</key>
+	<string>/var/log/soro/soro-daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/soro/soro-daemon.err.log</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>SORO_LOG</key>
+		<string>info</string>
+	</dict>
+</dict>
+</plist>

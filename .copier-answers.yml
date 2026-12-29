@@ -68,6 +68,7 @@ deny_bans:
     - soro-git
     - soro-forge
     - soro-sdk
+    - soro-daemon
 deny_ignore: []
 deny_licenses:
 -   license: BSD-3-Clause
