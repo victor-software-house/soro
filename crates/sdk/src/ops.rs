@@ -702,10 +702,14 @@ fn persist_gitmodules_preserving_failed(
                 continue;
             };
             let path = repo.rel_path.display().to_string();
-            if let Some(prev_entry) = existing.get(&path) {
-                entries.insert(path, prev_entry.clone());
-            } else {
-                entries.remove(&path);
+            entries.remove(&path);
+            let previous = existing
+                .get(&path)
+                .or_else(|| existing.values().find(|entry| entry.name == *key));
+            if let Some(prev_entry) = previous {
+                entries
+                    .entry(prev_entry.path.clone())
+                    .or_insert_with(|| prev_entry.clone());
             }
         }
     }

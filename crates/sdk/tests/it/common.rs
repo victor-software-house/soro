@@ -69,14 +69,21 @@ pub(crate) fn stage_mixed_sync_and_probe_workspace() -> (TempDir, String) {
         "repos:",
         "  good:",
         &format!("    upstream: {origin_str}"),
+        "    checkout: submodule",
         "    pin: main",
         "  bad_a:",
         &format!("    upstream: {}", bad_one.to_str().expect("utf8 bad_one")),
+        "    checkout: submodule",
         "  bad_b:",
         &format!("    upstream: {}", bad_two.to_str().expect("utf8 bad_two")),
         "",
     ]
     .join("\n");
     fs::write(dir.path().join("catalog.yaml"), catalog).expect("writes mixed catalog");
+    fs::write(
+        dir.path().join(".gitmodules"),
+        ctl_fixture::fixture!("workspace/seed.gitmodules").text(),
+    )
+    .expect("writes seed gitmodules");
     (dir, origin_str.to_owned())
 }

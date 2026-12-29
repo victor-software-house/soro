@@ -7,7 +7,7 @@ use serde_json::Value;
 #[cfg(unix)]
 use crate::common::{
     make_dirty_and_drift_lockfile, mutate_gitmodules_for_drift, spawn_soro_daemon,
-    stage_extended_sync_workspace, stage_pin_variants_workspace,
+    stage_extended_sync_workspace, stage_pin_variants_workspace, stage_probe_failure_workspace,
 };
 use crate::common::{
     run_soro, snap_settings, stage_broken_fixture, stage_sync_workspace_fixture,
@@ -465,5 +465,21 @@ fn sync_pin_variants_lock_modes_and_submodule_drift_cover_paths() {
     assert!(
         findings.iter().any(|f| f["finding"] == "submodule-drift"),
         "json check reports submodule-drift"
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+fn check_renders_redacted_probe_failures_for_unreachable_upstreams() {
+    let suite = stage_probe_failure_workspace();
+    let check = run_soro(suite.path(), &["check", "--format", "pretty"]);
+    assert_ne!(
+        check.code, 0,
+        "check fails when unreachable repo has no cached tips"
+    );
+    let combined = format!("{}{}", check.stdout, check.stderr);
+    assert!(
+        !combined.contains("supersecret"),
+        "probe failure output redacts url userinfo"
     );
 }
