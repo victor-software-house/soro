@@ -362,5 +362,22 @@ mod forkctl_tests {
         let bad = parse_forkctl_status_json("alpha", "acme-forks/alpha", "not-json")
             .expect_err("bad json fails");
         assert_eq!(bad.code(), "soro.sdk.forkctl_parse", "parse error code");
+
+        let empty_obj = parse_forkctl_status_json("alpha", "acme-forks/alpha", "{}")
+            .expect_err("empty object rejected");
+        assert_eq!(
+            empty_obj.code(),
+            "soro.sdk.forkctl_parse",
+            "empty json object rejected"
+        );
+
+        let wrapped = parse_forkctl_status_json(
+            "alpha",
+            "acme-forks/alpha",
+            r#"{"data":{"behind":2,"ahead":1}}"#,
+        )
+        .expect("data envelope parsed");
+        assert_eq!(wrapped.behind_commits, 2, "wrapped behind count");
+        assert_eq!(wrapped.ahead_commits, 1, "wrapped ahead count");
     }
 }

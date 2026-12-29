@@ -30,6 +30,7 @@ pub(crate) fn canonical_upstream(raw: &str) -> String {
 
 /// Extracts the branch name from a `pin` value, returning `None` for
 /// `"latest"`, commit hashes, and tag/non-branch refs.
+#[cfg(feature = "git")]
 #[must_use]
 pub(crate) fn pin_as_branch(pin: &str) -> Option<&str> {
     let trimmed = pin.trim();

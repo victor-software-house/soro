@@ -4,6 +4,10 @@ use insta::{Settings, assert_snapshot, internals::SettingsBindDropGuard};
 use rstest::rstest;
 use serde_json::Value;
 
+#[cfg(unix)]
+use crate::common::{
+    make_dirty_and_drift_lockfile, spawn_soro_daemon, stage_extended_sync_workspace,
+};
 use crate::common::{
     run_soro, snap_settings, stage_broken_fixture, stage_sync_workspace_fixture,
     stage_workspace_fixture, temp_dir,
@@ -238,4 +242,127 @@ fn init_formats_lock_modes_filters_and_error_paths_are_covered() {
         ],
     );
     assert_ne!(fail_exec.code, 0, "failing exec reports non-zero outcome");
+}
+
+#[cfg(unix)]
+#[rstest]
+fn daemon_start_status_stop_and_install_validation_work_via_cli() {
+    use std::{thread, time::Duration};
+
+    let dir = temp_dir();
+    let runtime_dir = dir.path().join("run");
+    let sock_path = runtime_dir.join("soro-v1.sock");
+    let mut daemon = spawn_soro_daemon(dir.path(), &runtime_dir);
+
+    for _ in 0..50 {
+        if sock_path.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(sock_path.exists(), "daemon bound soro-v1.sock");
+
+    let sock_arg = sock_path.to_str().expect("utf8 sock");
+    let status = run_soro(
+        dir.path(),
+        &[
+            "daemon", "status", "--socket", sock_arg, "--format", "pretty",
+        ],
+    );
+    assert_eq!(status.code, 0, "daemon status exits 0: {}", status.stderr);
+    assert!(
+        status.stdout.contains("protocol"),
+        "daemon status prints protocol"
+    );
+
+    let stop = run_soro(
+        dir.path(),
+        &["daemon", "stop", "--socket", sock_arg, "--format", "pretty"],
+    );
+    assert_eq!(stop.code, 0, "daemon stop exits 0: {}", stop.stderr);
+    let exit_status = daemon.wait().expect("reaps daemon child");
+    assert!(exit_status.success(), "daemon drained cleanly");
+
+    let bad_install = run_soro(
+        dir.path(),
+        &[
+            "daemon",
+            "install",
+            "--socket",
+            "/tmp/mismatched-soro-install.sock",
+        ],
+    );
+    assert_ne!(
+        bad_install.code, 0,
+        "install with mismatched socket path fails"
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+fn sync_submodules_bare_hooks_locked_and_check_findings_cover_paths() {
+    let (suite, stub_forkctl) = stage_extended_sync_workspace();
+
+    let first_sync = run_soro(suite.path(), &["sync", "--format", "pretty"]);
+    assert_eq!(
+        first_sync.code, 0,
+        "first sync exits 0: {}",
+        first_sync.stderr
+    );
+    assert!(
+        suite.path().join(".gitmodules").is_file(),
+        "gitmodules created"
+    );
+
+    let second_sync = run_soro(suite.path(), &["sync", "--format", "pretty"]);
+    assert_eq!(
+        second_sync.code, 0,
+        "second sync exits 0: {}",
+        second_sync.stderr
+    );
+
+    let forkctl_arg = stub_forkctl.to_str().expect("utf8 stub");
+    let status = run_soro(
+        suite.path(),
+        &[
+            "status",
+            "--forks",
+            "--forkctl-bin",
+            forkctl_arg,
+            "--format",
+            "pretty",
+        ],
+    );
+    assert_eq!(status.code, 0, "status --forks exits 0: {}", status.stderr);
+
+    make_dirty_and_drift_lockfile(suite.path());
+
+    let check = run_soro(
+        suite.path(),
+        &[
+            "check",
+            "--forks",
+            "--forkctl-bin",
+            forkctl_arg,
+            "--strict",
+            "--format",
+            "pretty",
+        ],
+    );
+    assert_ne!(
+        check.code, 0,
+        "check detects dirty, mirror-behind, and fork lag"
+    );
+    assert!(
+        check.stderr.contains("lags upstream"),
+        "check reports live pre-push MirrorBehind finding: stdout={} stderr={}",
+        check.stdout,
+        check.stderr
+    );
+
+    let locked_sync = run_soro(suite.path(), &["sync", "--locked"]);
+    assert_ne!(
+        locked_sync.code, 0,
+        "sync --locked rejects drifted lockfile"
+    );
 }

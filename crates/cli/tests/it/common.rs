@@ -1,6 +1,10 @@
 //! Hermetic CLI runner and `insta` snapshot helpers for `soro`.
 
-use std::{env, fs, path::Path, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+};
 
 use ctl_fixture::fixture;
 use insta::{Settings, internals::SettingsBindDropGuard};
@@ -117,6 +121,98 @@ pub(crate) fn run_soro(cwd: &Path, args: &[&str]) -> CliOutput {
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     }
+}
+
+#[cfg(unix)]
+#[expect(clippy::expect_used, reason = "integration test helper")]
+pub(crate) fn spawn_soro_daemon(cwd: &Path, runtime_dir: &Path) -> Child {
+    let home = cwd.join(".test-home");
+    fs::create_dir_all(&home).expect("creates private home");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_soro"));
+    cmd.current_dir(cwd)
+        .args([
+            "daemon",
+            "start",
+            "--runtime-dir",
+            runtime_dir.to_str().expect("utf8 runtime"),
+            "--idle-secs",
+            "30",
+            "--max-frame-bytes",
+            "1048576",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/local/bin")
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", home.join(".run"))
+        .env("NO_COLOR", "1");
+    if let Some(profile) = env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    cmd.spawn().expect("spawns soro daemon")
+}
+
+#[cfg(unix)]
+#[expect(clippy::expect_used, reason = "integration test helper")]
+pub(crate) fn stage_extended_sync_workspace() -> (TempDir, PathBuf) {
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt as _};
+
+    let suite = stage_sync_workspace_fixture();
+    let origin = suite.path().join("origin/alpha.git");
+    let origin_str = origin.to_str().expect("utf8 origin");
+    let stub_forkctl = suite.path().join("fake-forkctl.sh");
+    let script = fixture!("workspace/fake-forkctl.sh").text();
+    fs::write(&stub_forkctl, script).expect("writes fake forkctl");
+    fs::set_permissions(&stub_forkctl, Permissions::from_mode(0o755)).expect("chmod forkctl");
+
+    let catalog = [
+        "schema: 1",
+        "catalog:",
+        "  dir: repos",
+        "  checkout: clone",
+        "  lock_refs: summary",
+        "mirror:",
+        "  org: acme-mirrors",
+        r#"  name_pattern: "hub.{name}""#,
+        "hooks:",
+        r#"  post_clone: ["printf cloned"]"#,
+        r#"  post_sync: ["printf synced"]"#,
+        "repos:",
+        "  alpha:",
+        &format!("    upstream: {origin_str}"),
+        "    group: core",
+        "    checkout: submodule",
+        "    pin: main",
+        "    fork:",
+        "      repo: acme-forks/alpha",
+        "  bare_repo:",
+        &format!("    upstream: {origin_str}"),
+        "    checkout: bare",
+        "  paused:",
+        &format!("    upstream: {origin_str}"),
+        "    sync: false",
+        "",
+    ]
+    .join("\n");
+    fs::write(suite.path().join("catalog.yaml"), catalog).expect("writes extended catalog");
+    (suite, stub_forkctl)
+}
+
+#[cfg(unix)]
+#[expect(clippy::expect_used, reason = "integration test helper")]
+pub(crate) fn make_dirty_and_drift_lockfile(root: &Path) {
+    use soro_sdk::core::CatalogLock;
+
+    fs::write(root.join("repos/alpha/dirty.txt"), "dirty\n").expect("creates dirty file");
+    let lock_path = root.join("catalog.lock");
+    let lock_text = fs::read_to_string(&lock_path).expect("reads lockfile");
+    let mut lock = CatalogLock::from_toml_str(&lock_text).expect("parses catalog.lock");
+    let alpha = lock.repos.get_mut("alpha").expect("alpha entry in lock");
+    alpha.branches.insert(
+        "main".to_owned(),
+        "0000000000000000000000000000000000000000".to_owned(),
+    );
+    let rendered = lock.to_toml_string().expect("renders mutated lock");
+    fs::write(&lock_path, rendered).expect("writes mutated lock");
 }
 
 #[rstest_fixture]

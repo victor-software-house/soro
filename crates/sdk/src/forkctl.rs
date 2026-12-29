@@ -99,10 +99,12 @@ pub async fn check_fork_lag(
             |p| catalog.root_dir.join(p),
         );
         if !cwd.exists() {
-            findings.push(CatalogFinding::MissingCheckout {
-                repo_key: repo.key.clone(),
-                path: cwd.display().to_string(),
-            });
+            if fork.path.is_some() {
+                findings.push(CatalogFinding::MissingCheckout {
+                    repo_key: repo.key.clone(),
+                    path: cwd.display().to_string(),
+                });
+            }
             continue;
         }
         let output = run_child(

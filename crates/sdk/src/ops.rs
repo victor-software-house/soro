@@ -4,8 +4,10 @@
 #[cfg(all(feature = "git", feature = "tasks"))]
 mod sync;
 
-#[cfg(all(feature = "git", feature = "tasks"))]
+#[cfg(feature = "tasks")]
 use std::path::PathBuf;
+#[cfg(all(feature = "git", feature = "tasks"))]
+use std::sync::Arc;
 use std::{
     collections::BTreeMap,
     fs,
@@ -15,6 +17,8 @@ use std::{
 
 use bok::{Builder, EnumStr};
 use serde::Serialize;
+#[cfg(all(feature = "git", feature = "tasks"))]
+use soro_core::ResolvedRepo;
 use soro_core::{
     CatalogLock, CheckoutMode, LockRefsMode, LockedReleases, LockedRepo, LockedTags,
     RepoLockStatus, ResolvedCatalog,
@@ -27,6 +31,8 @@ use soro_git::{GitmodulesEntry, sync_gitmodules_file};
 use tokio::runtime::Builder as RuntimeBuilder;
 #[cfg(all(feature = "daemon", feature = "tasks"))]
 use tokio::signal;
+#[cfg(all(feature = "git", feature = "tasks"))]
+use tokio::task::JoinSet;
 
 #[cfg(all(feature = "git", feature = "tasks"))]
 use self::sync::sync_single_repo;
@@ -412,14 +418,14 @@ pub fn lock_catalog(
         let abs = catalog.root_dir.join(&repo.rel_path);
         let (_, local_head) = inspect_git_checkout(repo.checkout, &abs)?;
         let checkout_rev = local_head.or_else(|| prev.and_then(|p| p.checkout_rev.clone()));
-        let tags = prev.map_or_else(
-            || default_locked_tags(mode),
-            |p| coerce_locked_tags(&p.tags, mode),
-        );
-        let releases = prev.map_or_else(
-            || default_locked_releases(mode),
-            |p| coerce_locked_releases(&p.releases, mode),
-        );
+        let tags = match prev {
+            None => default_locked_tags(mode),
+            Some(entry) => coerce_locked_tags(&entry.tags, mode, &path)?,
+        };
+        let releases = match prev {
+            None => default_locked_releases(mode),
+            Some(entry) => coerce_locked_releases(&entry.releases, mode, &path)?,
+        };
         next_lock.repos.insert(
             repo.key.clone(),
             LockedRepo {
@@ -460,14 +466,27 @@ fn default_locked_tags(mode: LockRefsMode) -> LockedTags {
     }
 }
 
-fn coerce_locked_tags(existing: &LockedTags, mode: LockRefsMode) -> LockedTags {
+fn coerce_locked_tags(
+    existing: &LockedTags,
+    mode: LockRefsMode,
+    lock_path: &Path,
+) -> Result<LockedTags, SdkError> {
     match (existing, mode) {
         (LockedTags::Summary(summary), LockRefsMode::Summary) => {
-            LockedTags::Summary(summary.clone())
+            Ok(LockedTags::Summary(summary.clone()))
         }
-        (LockedTags::Full(map), LockRefsMode::Full) => LockedTags::Full(map.clone()),
-        (LockedTags::Full(map), LockRefsMode::Summary) => LockedTags::summary_from(map),
-        (LockedTags::Summary(_), LockRefsMode::Full) => LockedTags::full_from(BTreeMap::new()),
+        (LockedTags::Full(map), LockRefsMode::Full) => Ok(LockedTags::Full(map.clone())),
+        (LockedTags::Full(map), LockRefsMode::Summary) => Ok(LockedTags::summary_from(map)),
+        (LockedTags::Summary(summary), LockRefsMode::Full) if summary.count == 0 => {
+            Ok(LockedTags::full_from(BTreeMap::new()))
+        }
+        (LockedTags::Summary(summary), LockRefsMode::Full) => Err(SdkError::Io {
+            path: lock_path.to_path_buf(),
+            source: IoError::other(format!(
+                "cannot expand summary tag lock ({} tags) to full without live ref discovery",
+                summary.count
+            )),
+        }),
     }
 }
 
@@ -478,20 +497,64 @@ fn default_locked_releases(mode: LockRefsMode) -> LockedReleases {
     }
 }
 
-fn coerce_locked_releases(existing: &LockedReleases, mode: LockRefsMode) -> LockedReleases {
+fn coerce_locked_releases(
+    existing: &LockedReleases,
+    mode: LockRefsMode,
+    lock_path: &Path,
+) -> Result<LockedReleases, SdkError> {
     match (existing, mode) {
         (LockedReleases::Summary(summary), LockRefsMode::Summary) => {
-            LockedReleases::Summary(summary.clone())
+            Ok(LockedReleases::Summary(summary.clone()))
         }
-        (LockedReleases::Full(map), LockRefsMode::Full) => LockedReleases::Full(map.clone()),
+        (LockedReleases::Full(map), LockRefsMode::Full) => Ok(LockedReleases::Full(map.clone())),
         (LockedReleases::Full(map), LockRefsMode::Summary) => {
-            let latest = map.keys().next_back().cloned();
-            LockedReleases::summary_from(map, latest)
+            Ok(LockedReleases::summary_from(map, None))
         }
-        (LockedReleases::Summary(_), LockRefsMode::Full) => {
-            LockedReleases::full_from(BTreeMap::new())
+        (LockedReleases::Summary(summary), LockRefsMode::Full) if summary.count == 0 => {
+            Ok(LockedReleases::full_from(BTreeMap::new()))
         }
+        (LockedReleases::Summary(summary), LockRefsMode::Full) => Err(SdkError::Io {
+            path: lock_path.to_path_buf(),
+            source: IoError::other(format!(
+                "cannot expand summary release lock ({} releases) to full without live discovery",
+                summary.count
+            )),
+        }),
     }
+}
+
+#[cfg(all(feature = "git", feature = "tasks"))]
+fn static_sync_row(repo: &ResolvedRepo, action: &str) -> RepoSyncRow {
+    RepoSyncRow {
+        repo_key: repo.key.clone(),
+        rel_path: repo.rel_path.display().to_string(),
+        checkout: repo.checkout,
+        action: action.to_owned(),
+        hooks_run: 0,
+    }
+}
+
+#[cfg(all(feature = "git", feature = "tasks"))]
+fn build_submodule_entries(catalog: &ResolvedCatalog) -> BTreeMap<String, GitmodulesEntry> {
+    let mut entries = BTreeMap::new();
+    for repo in catalog
+        .repos
+        .values()
+        .filter(|repo| repo.checkout == CheckoutMode::Submodule)
+    {
+        let path = repo.rel_path.display().to_string();
+        entries.insert(
+            path.clone(),
+            GitmodulesEntry {
+                name: repo.key.clone(),
+                path,
+                url: canonical_upstream(&repo.entry.upstream),
+                branch: pin_as_branch(&repo.entry.pin).map(str::to_owned),
+                extra: BTreeMap::new(),
+            },
+        );
+    }
+    entries
 }
 
 /// Syncs workspace checkouts, `.gitmodules`, `catalog.lock`, and lifecycle
@@ -517,58 +580,54 @@ pub async fn sync_catalog(
         }
     }
 
-    let mut rows = Vec::with_capacity(selected.len());
+    let mut ordered_rows: BTreeMap<usize, RepoSyncRow> = BTreeMap::new();
     let mut has_selected_submodules = false;
-    let scheduler = WorkScheduler::from_config(catalog.manifest.catalog.concurrency);
+    let scheduler = Arc::new(WorkScheduler::from_config(
+        catalog.manifest.catalog.concurrency,
+    ));
+    let mut join_set = JoinSet::new();
 
-    for repo in &selected {
+    for (idx, repo) in selected.iter().enumerate() {
         if !repo.entry.sync {
-            rows.push(RepoSyncRow {
-                repo_key: repo.key.clone(),
-                rel_path: repo.rel_path.display().to_string(),
-                checkout: repo.checkout,
-                action: "skipped".to_owned(),
-                hooks_run: 0,
-            });
+            ordered_rows.insert(idx, static_sync_row(repo, "skipped"));
             continue;
         }
         if repo.checkout == CheckoutMode::Submodule {
             has_selected_submodules = true;
         }
         if request.dry_run {
-            rows.push(RepoSyncRow {
-                repo_key: repo.key.clone(),
-                rel_path: repo.rel_path.display().to_string(),
-                checkout: repo.checkout,
-                action: "would-sync".to_owned(),
-                hooks_run: 0,
-            });
+            ordered_rows.insert(idx, static_sync_row(repo, "would-sync"));
             continue;
         }
 
-        let row = sync_single_repo(catalog, repo, &scheduler, request).await?;
-        rows.push(row);
+        let catalog_owned = catalog.clone();
+        let repo_owned = (*repo).clone();
+        let sched = Arc::clone(&scheduler);
+        let run_hooks_flag = request.run_hooks;
+        let dry_run = request.dry_run;
+        let locked = request.locked;
+        join_set.spawn(async move {
+            let single_req = SyncRequest {
+                filter: RepoFilter::default(),
+                dry_run,
+                locked,
+                run_hooks: run_hooks_flag,
+            };
+            let row = sync_single_repo(&catalog_owned, &repo_owned, &sched, &single_req).await?;
+            Ok::<(usize, RepoSyncRow), SdkError>((idx, row))
+        });
     }
 
-    let mut submodule_entries = BTreeMap::new();
-    for repo in catalog
-        .repos
-        .values()
-        .filter(|repo| repo.checkout == CheckoutMode::Submodule)
-    {
-        let path = repo.rel_path.display().to_string();
-        submodule_entries.insert(
-            path.clone(),
-            GitmodulesEntry {
-                name: repo.key.clone(),
-                path,
-                url: repo.entry.upstream.clone(),
-                branch: pin_as_branch(&repo.entry.pin).map(str::to_owned),
-                extra: BTreeMap::new(),
-            },
-        );
+    while let Some(joined) = join_set.join_next().await {
+        let (idx, row) = joined.map_err(|err| SdkError::ChildFailed {
+            argv: vec!["sync".to_owned()],
+            status: "sync task join error".to_owned(),
+            stderr: err.to_string(),
+        })??;
+        ordered_rows.insert(idx, row);
     }
 
+    let submodule_entries = build_submodule_entries(catalog);
     let gitmodules_updated = !request.dry_run
         && has_selected_submodules
         && !submodule_entries.is_empty()
@@ -583,7 +642,7 @@ pub async fn sync_catalog(
         dry_run: request.dry_run,
         gitmodules_updated,
         lock_updated,
-        repos: rows,
+        repos: ordered_rows.into_values().collect(),
     })
 }
 
