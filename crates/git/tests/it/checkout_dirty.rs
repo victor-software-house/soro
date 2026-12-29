@@ -11,7 +11,8 @@ use soro_git::{
 };
 
 use crate::common::{
-    remove_test_dir, remove_test_file, temp_workspace, write_commit, write_test_file,
+    make_executable, make_non_executable, make_symlink, remove_test_dir, remove_test_file, run_git,
+    temp_workspace, write_commit, write_test_file,
 };
 
 #[rstest]
@@ -193,6 +194,100 @@ fn parse_gitmodules_rejects_malformed_input(#[case] bad_input: String) {
         err.code(),
         "soro.git.submodule",
         "malformed gitmodules code"
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+fn dirty_check_covers_tracked_blobs_modes_symlinks_staged_and_crlf() {
+    let dir = temp_workspace();
+    let repo = dir.path().join("tracked");
+    write_test_file(
+        &repo.join(".gitattributes"),
+        &fixture!("sample.gitattributes").text(),
+    );
+    write_test_file(&repo.join("nested/note.txt"), "hello\n");
+    write_test_file(&repo.join("run.sh"), "#!/bin/sh\n");
+    make_executable(&repo.join("run.sh"));
+    write_test_file(&repo.join("line.crlf"), "line1\n");
+    write_test_file(&repo.join("blob.bin"), "raw\n");
+    write_test_file(&repo.join("asset.lfs"), "pointer\n");
+    make_symlink("nested/note.txt", &repo.join("note.link"));
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["add", "."]);
+    assert!(
+        is_worktree_dirty(&repo).expect("unborn with staged index is dirty"),
+        "staged files on unborn HEAD count as dirty"
+    );
+    run_git(&repo, &["commit", "-m", "initial"]);
+    assert!(
+        !is_worktree_dirty(&repo).expect("clean committed repo"),
+        "clean committed repo with blob, exec, symlink, and attrs is clean"
+    );
+
+    write_test_file(&repo.join("line.crlf"), "line1\r\n");
+    assert!(
+        !is_worktree_dirty(&repo).expect("eol=crlf normalized"),
+        "eol=crlf file with CRLF matches LF index blob"
+    );
+
+    write_test_file(&repo.join("blob.bin"), "raw\r\n");
+    assert!(
+        is_worktree_dirty(&repo).expect("binary crlf is dirty"),
+        "binary file does not normalize CRLF"
+    );
+    write_test_file(&repo.join("blob.bin"), "raw\n");
+
+    make_non_executable(&repo.join("run.sh"));
+    assert!(
+        is_worktree_dirty(&repo).expect("mode flip dirty under fileMode"),
+        "losing executable bit makes repo dirty"
+    );
+    run_git(&repo, &["config", "core.fileMode", "false"]);
+    assert!(
+        !is_worktree_dirty(&repo).expect("mode flip ignored when fileMode=false"),
+        "core.fileMode=false ignores executable bit flip"
+    );
+    run_git(&repo, &["config", "core.fileMode", "true"]);
+    make_executable(&repo.join("run.sh"));
+
+    run_git(&repo, &["config", "core.autocrlf", "input"]);
+    write_test_file(&repo.join("nested/note.txt"), "hello\r\n");
+    assert!(
+        !is_worktree_dirty(&repo).expect("autocrlf=input normalizes text"),
+        "core.autocrlf=input normalizes tracked text file"
+    );
+
+    write_test_file(&repo.join("nested/note.txt"), "edited\n");
+    run_git(&repo, &["add", "nested/note.txt"]);
+    assert!(
+        is_worktree_dirty(&repo).expect("staged diff detected"),
+        "staged edit against HEAD makes repo dirty"
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+fn dirty_check_detects_missing_tracked_file_and_ignored_parent_with_tracked_child() {
+    let dir = temp_workspace();
+    let repo = dir.path().join("tracked-ignore");
+    write_test_file(&repo.join(".gitignore"), "out/\n");
+    write_test_file(&repo.join("out/keep.txt"), "keep\n");
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["add", "-f", ".gitignore", "out/keep.txt"]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+
+    write_test_file(&repo.join("out/untracked.tmp"), "temp\n");
+    assert!(
+        !is_worktree_dirty(&repo).expect("untracked child in ignored dir"),
+        "untracked file inside ignored dir with tracked sibling stays clean"
+    );
+
+    remove_test_file(&repo.join("out/keep.txt"));
+    assert!(
+        is_worktree_dirty(&repo).expect("missing tracked file detected"),
+        "deleted tracked file makes repo dirty"
     );
 }
 

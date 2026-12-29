@@ -1,5 +1,7 @@
 //! Worktree, index, symlink, submodule, ignore, and attribute checks.
 
+#[cfg(not(unix))]
+use std::time::UNIX_EPOCH;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -43,6 +45,12 @@ enum EntryTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextPolicy {
+    Binary,
+    NormalizeCrlf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttrPolicy {
     Binary,
     NormalizeCrlf,
@@ -63,7 +71,8 @@ struct IgnoreRule {
 
 struct AttrRule {
     matcher: GlobMatcher,
-    policy: AttrPolicy,
+    text: Option<TextPolicy>,
+    filter: Option<bool>,
 }
 
 /// Checks if `repo` has staged, edited, missing, or untracked files.
@@ -330,11 +339,19 @@ fn stat_cache_matches(meta: &fs::Metadata, stat: &Stat) -> bool {
             stat.mtime.secs > 0 && u32::try_from(meta.mtime()).ok() == Some(stat.mtime.secs);
         let nsecs_ok = stat.mtime.nsecs == 0
             || u32::try_from(meta.mtime_nsec()).ok() == Some(stat.mtime.nsecs);
-        let ino_ok = stat.ino == 0 || u32::try_from(meta.ino()).ok() == Some(stat.ino);
+        let ino_ok = stat.ino == 0 || (meta.ino() & u64::from(u32::MAX)) == u64::from(stat.ino);
         secs_ok && nsecs_ok && ino_ok
     };
     #[cfg(not(unix))]
-    let unix_matches = false;
+    let unix_matches = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .is_some_and(|mtime| {
+            stat.mtime.secs > 0
+                && (mtime.as_secs() & u64::from(u32::MAX)) == u64::from(stat.mtime.secs)
+                && (stat.mtime.nsecs == 0 || mtime.subsec_nanos() == stat.mtime.nsecs)
+        });
     size_matches && unix_matches
 }
 
@@ -594,34 +611,40 @@ fn append_attr_rules(text: &str, base_dir: &Path, out: &mut Vec<AttrRule>) {
         let Some(pattern) = parts.next() else {
             continue;
         };
-        let Some(policy) = parse_attr_policy(parts) else {
+        let Some((text, filter)) = parse_attr_updates(parts) else {
             continue;
         };
         let patterns = expand_ignore_patterns(&base_prefix, pattern);
         let Ok(matcher) = GlobMatcher::compile(patterns.iter().map(String::as_str), None) else {
             continue;
         };
-        out.push(AttrRule { matcher, policy });
+        out.push(AttrRule {
+            matcher,
+            text,
+            filter,
+        });
     }
 }
 
-fn parse_attr_policy<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<AttrPolicy> {
-    let mut text_policy = None;
-    let mut has_filter = false;
+fn parse_attr_updates<'a>(
+    tokens: impl Iterator<Item = &'a str>,
+) -> Option<(Option<TextPolicy>, Option<bool>)> {
+    let mut text = None;
+    let mut filter = None;
     for token in tokens {
         match token {
-            "binary" | "-text" => text_policy = Some(AttrPolicy::Binary),
+            "binary" | "-text" => text = Some(TextPolicy::Binary),
             "text" | "text=auto" | "eol=crlf" | "eol=lf" => {
-                text_policy = Some(AttrPolicy::NormalizeCrlf);
+                text = Some(TextPolicy::NormalizeCrlf);
             }
-            "-filter" | "!filter" => has_filter = false,
+            "-filter" | "!filter" => filter = Some(false),
             other if other.starts_with("filter=") && other.len() > "filter=".len() => {
-                has_filter = true;
+                filter = Some(true);
             }
             _ => {}
         }
     }
-    if has_filter { Some(AttrPolicy::ExternalFilter) } else { text_policy }
+    (text.is_some() || filter.is_some()).then_some((text, filter))
 }
 
 fn resolve_attr_policy(
@@ -630,13 +653,26 @@ fn resolve_attr_policy(
     rel: &Path,
 ) -> Option<AttrPolicy> {
     let normalized = rel.to_string_lossy().replace('\\', "/");
-    let mut found = None;
+    let mut text = None;
+    let mut filter = false;
     for rule in rules.iter().chain(info_rules.iter()) {
         if rule.matcher.is_match(&normalized) {
-            found = Some(rule.policy);
+            if let Some(updated_text) = rule.text {
+                text = Some(updated_text);
+            }
+            if let Some(updated_filter) = rule.filter {
+                filter = updated_filter;
+            }
         }
     }
-    found
+    if filter {
+        Some(AttrPolicy::ExternalFilter)
+    } else {
+        text.map(|policy| match policy {
+            TextPolicy::Binary => AttrPolicy::Binary,
+            TextPolicy::NormalizeCrlf => AttrPolicy::NormalizeCrlf,
+        })
+    }
 }
 
 fn expand_ignore_patterns(base_prefix: &str, cleaned: &str) -> Vec<String> {

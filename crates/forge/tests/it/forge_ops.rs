@@ -186,13 +186,8 @@ mod github_tests {
             .await;
     }
 
-    #[tokio::test]
-    async fn batched_probe_handles_found_mismatch_rename_and_delete() {
-        let server = MockServer::start().await;
-        let (client, _) = test_client(&server);
-        mount_batched_probe_mocks(&server, &sha('a'), &sha('b')).await;
-
-        let targets = vec![
+    fn sample_probe_targets() -> Vec<GitHubProbeTarget> {
+        vec![
             GitHubProbeTarget::builder()
                 .repo_key("demo".to_owned())
                 .owner("acme".to_owned())
@@ -220,7 +215,15 @@ mod github_tests {
                 .tag_patterns(vec!["**".to_owned()])
                 .asset_patterns(vec!["*".to_owned()])
                 .build(),
-        ];
+        ]
+    }
+
+    #[tokio::test]
+    async fn batched_probe_handles_found_mismatch_rename_and_delete() {
+        let server = MockServer::start().await;
+        let (client, _) = test_client(&server);
+        mount_batched_probe_mocks(&server, &sha('a'), &sha('b')).await;
+        let targets = sample_probe_targets();
 
         let probes = probe_github_batch(&client, &targets, DEFAULT_PROBE_CHUNK_SIZE)
             .await
@@ -300,7 +303,7 @@ mod github_tests {
     #[tokio::test]
     async fn provisions_private_mirror_checks_rulesets_and_syncs_filtered_releases() {
         let server = MockServer::start().await;
-        let (client, allowed) = test_client(&server);
+        let (client, _) = test_client(&server);
 
         Mock::given(method("POST"))
             .and(path("/orgs/acme-mirrors/repos"))
