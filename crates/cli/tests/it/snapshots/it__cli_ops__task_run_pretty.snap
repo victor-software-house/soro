@@ -1,0 +1,11 @@
+---
+source: crates/cli/tests/it/cli_ops.rs
+---
+command  hello
+  repos  1
+
+┌───────┬────────┬─────────────┐
+│ repo  ┆ status ┆ output      │
+╞═══════╪════════╪═════════════╡
+│ alpha ┆ ok     ┆ hello:alpha │
+└───────┴────────┴─────────────┘

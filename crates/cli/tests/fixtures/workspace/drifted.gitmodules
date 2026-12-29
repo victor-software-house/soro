@@ -1,0 +1,7 @@
+[submodule "submod"]
+	path = repos/submod
+	url = https://github.com/acme/wrong.git
+	branch = develop
+[submodule "extra"]
+	path = repos/extra
+	url = https://github.com/acme/extra.git

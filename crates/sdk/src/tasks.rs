@@ -60,6 +60,9 @@ pub struct RepoCommandReport {
     pub stdout: String,
     /// Captured standard error.
     pub stderr: String,
+    /// Non-`None` error detail when this repo failed while sibling repos ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Options for [`run_task`] and [`exec_command`].
@@ -285,7 +288,7 @@ async fn execute_across_repos(
     if !plan.parallel {
         let mut out = Vec::with_capacity(repos.len());
         for repo in repos {
-            out.push(run_in_repo(catalog, repo, plan).await?);
+            out.push(run_in_repo_capturing(catalog, repo, plan).await);
         }
         return Ok(out);
     }
@@ -305,7 +308,7 @@ async fn execute_across_repos(
         let ignore_missing = plan.ignore_missing;
         let timeout_secs = plan.timeout_secs;
         join_set.spawn(async move {
-            let report = Box::pin(sched.run_local(run_in_dir(
+            let report = Box::pin(sched.run_local(run_in_dir_capturing(
                 &root_dir,
                 &repo_owned,
                 &ExecPlan {
@@ -318,8 +321,8 @@ async fn execute_across_repos(
                     timeout_secs,
                 },
             )))
-            .await?;
-            Ok::<(usize, RepoCommandReport), SdkError>((idx, report))
+            .await;
+            (idx, report)
         });
     }
 
@@ -329,10 +332,62 @@ async fn execute_across_repos(
             argv: vec![plan.program.clone()],
             status: "task join error".to_owned(),
             stderr: err.to_string(),
-        })??;
+        })?;
         ordered.insert(idx, report);
     }
     Ok(ordered.into_values().collect())
+}
+
+async fn run_in_repo_capturing(
+    catalog: &ResolvedCatalog,
+    repo: &ResolvedRepo,
+    plan: &ExecPlan,
+) -> RepoCommandReport {
+    run_in_dir_capturing(&catalog.root_dir, repo, plan).await
+}
+
+async fn run_in_dir_capturing(
+    root_dir: &Path,
+    repo: &ResolvedRepo,
+    plan: &ExecPlan,
+) -> RepoCommandReport {
+    match run_in_dir(root_dir, repo, plan).await {
+        Ok(report) => report,
+        Err(err) => {
+            let stderr = match &err {
+                SdkError::ChildFailed {
+                    argv: _,
+                    status: _,
+                    stderr,
+                }
+                | SdkError::ChildTimeout {
+                    argv: _,
+                    timeout_secs: _,
+                    stderr,
+                } => stderr.clone(),
+                SdkError::Core(_)
+                | SdkError::TaskNotFound { name: _ }
+                | SdkError::TargetNotFound { name: _ }
+                | SdkError::RepoNotFound { key: _ }
+                | SdkError::ForkctlParse { reason: _ }
+                | SdkError::Io { path: _, source: _ } => err.to_string(),
+                #[cfg(feature = "git")]
+                SdkError::Git(inner) => inner.to_string(),
+                #[cfg(feature = "forge")]
+                SdkError::Forge(inner) => inner.to_string(),
+                #[cfg(feature = "daemon")]
+                SdkError::Daemon(inner) => inner.to_string(),
+            };
+            RepoCommandReport {
+                repo_key: repo.key.clone(),
+                rel_path: repo.rel_path.display().to_string(),
+                skipped_missing: false,
+                stdout: String::new(),
+                stderr,
+                error: Some(err.to_string()),
+            }
+        }
+    }
 }
 
 async fn run_in_repo(
@@ -361,6 +416,7 @@ async fn run_in_dir(
                 skipped_missing: true,
                 stdout: String::new(),
                 stderr: String::new(),
+                error: None,
             });
         }
         return Err(SdkError::Io {
@@ -398,6 +454,7 @@ async fn run_in_dir(
         skipped_missing: false,
         stdout: output.stdout,
         stderr: output.stderr,
+        error: None,
     })
 }
 

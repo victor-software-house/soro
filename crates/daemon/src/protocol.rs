@@ -125,9 +125,8 @@ pub fn limits_from_config(config: &DaemonConfig) -> Limits {
 /// Converts `soro_core::DaemonConfig` into `unixd::Lifecycle`.
 #[must_use]
 pub fn lifecycle_from_config(config: &DaemonConfig) -> Lifecycle {
-    let mut lifecycle = Lifecycle::default();
-    if config.idle_secs > 0 {
-        lifecycle.idle_timeout = Duration::from_secs(config.idle_secs);
+    Lifecycle {
+        idle_timeout: Duration::from_secs(config.idle_secs),
+        ..Lifecycle::default()
     }
-    lifecycle
 }

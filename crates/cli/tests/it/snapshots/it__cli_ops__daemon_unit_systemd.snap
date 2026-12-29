@@ -1,0 +1,35 @@
+---
+source: crates/cli/tests/it/cli_ops.rs
+---
+target  systemd
+
+Socket unit
+
+[Unit]
+Description=soro-v1 (Listener) socket
+
+[Socket]
+ListenStream=/run/user/1000/soro/soro.sock
+FileDescriptorName=Listener
+SocketMode=0600
+DirectoryMode=0700
+Accept=no
+TriggerLimitIntervalSec=2
+TriggerLimitBurst=200
+
+[Install]
+WantedBy=sockets.target
+
+Service unit
+
+[Unit]
+Description=soro-v1
+Requires=soro-v1.socket
+After=soro-v1.socket
+StartLimitIntervalSec=10
+StartLimitBurst=100
+
+[Service]
+ExecStart="/usr/local/bin/soro" "daemon" "start"
+StandardOutput=journal
+StandardError=journal

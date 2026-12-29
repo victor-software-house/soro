@@ -1,14 +1,18 @@
 //! Atomic `catalog.lock` reading and writing.
 
 use std::{
-    fs::{self, File},
+    fs::{self, OpenOptions},
     io::{ErrorKind, Write as _},
     path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use soro_core::CatalogLock;
 
 use crate::error::SdkError;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Default lockfile name written beside a root catalog file.
 pub const LOCKFILE_NAME: &str = "catalog.lock";
@@ -64,26 +68,37 @@ pub fn write_lockfile_atomic(path: &Path, lock: &CatalogLock) -> Result<bool, Sd
         path: parent.clone(),
         source,
     })?;
+    write_temp_and_rename(&parent, path, rendered.as_bytes())?;
+    Ok(true)
+}
 
-    let tmp_path = parent.join(".catalog.lock.soro.tmp");
-    let mut file = File::create(&tmp_path).map_err(|source| SdkError::Io {
-        path: tmp_path.clone(),
-        source,
-    })?;
-    file.write_all(rendered.as_bytes())
+fn write_temp_and_rename(parent: &Path, path: &Path, bytes: &[u8]) -> Result<(), SdkError> {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".catalog.lock.soro.{}.{seq}.tmp", process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
         .map_err(|source| SdkError::Io {
             path: tmp_path.clone(),
             source,
         })?;
-    file.sync_all().map_err(|source| SdkError::Io {
-        path: tmp_path.clone(),
-        source,
-    })?;
+    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
+    if let Err(source) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SdkError::Io {
+            path: tmp_path,
+            source,
+        });
+    }
 
-    fs::rename(&tmp_path, path).map_err(|source| SdkError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(true)
+    if let Err(source) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SdkError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
 }

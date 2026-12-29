@@ -1,0 +1,13 @@
+---
+source: crates/cli/tests/it/cli_ops.rs
+---
+    root  <TMP>
+lockfile  present
+   repos  2
+
+┌───────┬──────────┬─────────┬───────┬────────┬─────────────┐
+│ repo  ┆ checkout ┆ present ┆ dirty ┆ lock   ┆ path        │
+╞═══════╪══════════╪═════════╪═══════╪════════╪═════════════╡
+│ alpha ┆ clone    ┆ yes     ┆ clean ┆ active ┆ repos/alpha │
+│ beta  ┆ remote   ┆ yes     ┆ clean ┆ active ┆ repos/beta  │
+└───────┴──────────┴─────────┴───────┴────────┴─────────────┘

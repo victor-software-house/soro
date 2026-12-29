@@ -50,11 +50,11 @@ impl WorkScheduler {
         F: Future<Output = T>,
     {
         let host_sem = self.host_semaphore(host);
-        let _net_permit = self.network.acquire().await;
         let _host_permit = match host_sem.as_ref() {
             Some(sem) => Some(sem.acquire().await),
             None => None,
         };
+        let _net_permit = self.network.acquire().await;
         fut.await
     }
 

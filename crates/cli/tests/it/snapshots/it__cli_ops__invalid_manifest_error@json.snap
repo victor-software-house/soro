@@ -1,0 +1,12 @@
+---
+source: crates/cli/tests/it/cli_ops.rs
+---
+{
+  "status": "err",
+  "schema_version": 1,
+  "error": {
+    "bin": "soro",
+    "message": "catalog parse failed: <TMP> unknown field `unknown_section`, expected one of `schema`, `imports`, `catalog`, `mirror`, `daemon`, `targets`, `tasks`, `hooks`, `repos`",
+    "kind": "soro.core.input"
+  }
+}

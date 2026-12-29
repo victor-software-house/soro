@@ -1,0 +1,14 @@
+---
+source: crates/cli/tests/it/cli_ops.rs
+---
+              root  <TMP>
+           dry_run  true
+gitmodules_updated  false
+      lock_updated  false
+
+┌───────┬──────────┬────────────┬───────┬─────────────┐
+│ repo  ┆ checkout ┆ action     ┆ hooks ┆ path        │
+╞═══════╪══════════╪════════════╪═══════╪═════════════╡
+│ alpha ┆ clone    ┆ would-sync ┆ 0     ┆ repos/alpha │
+│ beta  ┆ remote   ┆ would-sync ┆ 0     ┆ repos/beta  │
+└───────┴──────────┴────────────┴───────┴─────────────┘

@@ -1,6 +1,6 @@
 //! Integration tests for daemon lock, socket RPC, peer auth, caps, and units.
 
-use std::path::PathBuf;
+use std::{io::Error as IoError, path::PathBuf};
 
 use rstest::rstest;
 use soro_core::DaemonConfig;
@@ -23,6 +23,15 @@ fn protocol_and_config_conversions_preserve_bounds() {
         cfg.idle_secs,
         "idle timeout propagated"
     );
+    let zero_idle = lifecycle_from_config(&DaemonConfig {
+        idle_secs: 0,
+        ..DaemonConfig::default()
+    });
+    assert_eq!(
+        zero_idle.idle_timeout.as_secs(),
+        0,
+        "zero idle_secs disables idle exit"
+    );
     assert_eq!(
         DaemonError::AlreadyRunning {
             lock_path: PathBuf::from("/tmp/daemon.lock")
@@ -35,6 +44,69 @@ fn protocol_and_config_conversions_preserve_bounds() {
         DaemonError::PeerRejected.code(),
         "soro.daemon.peer_rejected",
         "peer rejected error code"
+    );
+    assert_eq!(
+        DaemonError::Unavailable {
+            reason: "down".to_owned()
+        }
+        .code(),
+        "soro.daemon.unavailable",
+        "unavailable code"
+    );
+    assert_eq!(
+        DaemonError::UnsafePath {
+            path: PathBuf::from("/tmp/x")
+        }
+        .code(),
+        "soro.daemon.unsafe_path",
+        "unsafe path code"
+    );
+    assert_eq!(
+        DaemonError::FrameTooLarge { limit: 64 }.code(),
+        "soro.daemon.frame_too_large",
+        "frame too large code"
+    );
+    assert_eq!(
+        DaemonError::Protocol {
+            reason: "bad".to_owned()
+        }
+        .code(),
+        "soro.daemon.protocol",
+        "protocol code"
+    );
+    assert_eq!(
+        DaemonError::Remote {
+            fault_code: "E".to_owned(),
+            message: "m".to_owned(),
+        }
+        .code(),
+        "soro.daemon.remote",
+        "remote code"
+    );
+    assert_eq!(
+        DaemonError::Cache {
+            reason: "c".to_owned()
+        }
+        .code(),
+        "soro.daemon.cache",
+        "cache code"
+    );
+    assert_eq!(
+        DaemonError::Service {
+            reason: "s".to_owned()
+        }
+        .code(),
+        "soro.daemon.service",
+        "service code"
+    );
+    assert_eq!(
+        DaemonError::Io {
+            path: PathBuf::from("/tmp/y"),
+            source: IoError::other("io"),
+        }
+        .code(),
+        "soro.daemon.io",
+        "io code"
     );
 }
 

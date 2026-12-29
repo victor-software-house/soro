@@ -1,0 +1,82 @@
+# Release config for soro.
+# Builds macOS and Linux musl archives and signs packslip.sigstore.json.
+# Publishes all workspace crates to crates.io with OIDC trust.
+
+owners = ["any-victor"]
+
+[prepare]
+after = ["cargo", "update", "--workspace"]
+stage = ["Cargo.lock"]
+
+[[packages]]
+name = "soro"
+path = "Cargo.toml"
+
+# The required verify job runs `cargo package` on every pull request and
+# merge-queue entry, so the upload skips cargo's second build of it.
+[packages.publish]
+verify = false
+
+# Workspace crates release together at one version, and root Cargo.toml pins
+# each internal crate to that exact version.
+[patterns.soro-core-requirement]
+match = 'soro-core = { path = "crates/core", version = "={version}", default-features = false }'
+occurrences = "once"
+whole_line = true
+
+[patterns.soro-daemon-requirement]
+match = 'soro-daemon = { path = "crates/daemon", version = "={version}", default-features = false }'
+occurrences = "once"
+whole_line = true
+
+[patterns.soro-forge-requirement]
+match = 'soro-forge = { path = "crates/forge", version = "={version}", default-features = false }'
+occurrences = "once"
+whole_line = true
+
+[patterns.soro-git-requirement]
+match = 'soro-git = { path = "crates/git", version = "={version}", default-features = false }'
+occurrences = "once"
+whole_line = true
+
+[patterns.soro-sdk-requirement]
+match = 'soro-sdk = { path = "crates/sdk", version = "={version}", default-features = false }'
+occurrences = "once"
+whole_line = true
+
+[[pins]]
+file = "Cargo.toml"
+package = "soro"
+patterns = [
+  "soro-core-requirement",
+  "soro-daemon-requirement",
+  "soro-forge-requirement",
+  "soro-git-requirement",
+  "soro-sdk-requirement",
+]
+
+[packslip]
+manifest = ".config/packslip.toml"
+attest = true
+
+[[assets.generated]]
+path = "share/usage/{bin}.kdl"
+run = ["{binary}", "--usage-spec"]
+
+[[assets.generated]]
+path = "share/skills/soro/SKILL.md"
+run = ["{binary}", "skill", "--stub"]
+
+[assets.darwin-arm64.packslip]
+requires = { os_min = "11.0" }
+
+[assets.linux-x64-musl]
+
+[assets.linux-arm64-musl]
+
+[changelog]
+internal_authors = [
+  "any-victor",
+  "github-actions[bot]",
+  "vsh-changeset-version[bot]",
+]

@@ -1,0 +1,11 @@
+---
+source: crates/cli/tests/it/cli_ops.rs
+---
+command  sh -c printf 'exec-ok'
+  repos  1
+
+┌───────┬────────┬─────────┐
+│ repo  ┆ status ┆ output  │
+╞═══════╪════════╪═════════╡
+│ alpha ┆ ok     ┆ exec-ok │
+└───────┴────────┴─────────┘

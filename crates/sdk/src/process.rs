@@ -25,6 +25,44 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1_048_576;
 
 const KILL_GRACE_PERIOD: Duration = Duration::from_millis(500);
 
+const STRIPPED_GIT_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+];
+
+struct ProcessGroupGuard {
+    pgid: Option<u32>,
+    armed: bool,
+}
+
+impl ProcessGroupGuard {
+    const fn new(pgid: Option<u32>) -> Self {
+        Self { pgid, armed: true }
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.armed
+            && let Some(raw_pid) = self.pgid
+            && let Ok(signed) = i32::try_from(raw_pid)
+            && let Some(pid) = Pid::from_raw(signed)
+        {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+    }
+}
+
 /// Explicit environment policy for a spawned child process.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EnvPolicy {
@@ -88,8 +126,15 @@ pub async fn run_child(spec: &ChildSpec<'_>) -> Result<ChildOutput, SdkError> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if matches!(spec.env_policy, EnvPolicy::ClearOnly) {
-        cmd.env_clear();
+    match spec.env_policy {
+        EnvPolicy::ClearOnly => {
+            cmd.env_clear();
+        }
+        EnvPolicy::InheritOverlay => {
+            for var in STRIPPED_GIT_ENV_VARS {
+                cmd.env_remove(var);
+            }
+        }
     }
     cmd.envs(spec.env);
     #[cfg(unix)]
@@ -98,48 +143,60 @@ pub async fn run_child(spec: &ChildSpec<'_>) -> Result<ChildOutput, SdkError> {
     }
 
     let mut child = cmd.spawn().map_err(|source| SdkError::Io {
-        path: spec.cwd.to_path_buf(),
+        path: if spec.cwd.is_dir() {
+            Path::new(spec.program).to_path_buf()
+        } else {
+            spec.cwd.to_path_buf()
+        },
         source,
     })?;
+    let pgid = child.id();
+    let mut pg_guard = ProcessGroupGuard::new(pgid);
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let cap = spec.max_output_bytes;
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
 
-    let io_and_wait = async {
-        let (stdout_res, stderr_res, status_res) = tokio::join!(
-            read_bounded(stdout_pipe, cap),
-            read_bounded(stderr_pipe, cap),
-            child.wait(),
-        );
-        (stdout_res, stderr_res, status_res)
-    };
-
-    let deadline = spec.timeout_secs.filter(|&secs| secs > 0);
-    let outcome = match deadline {
-        Some(secs) => {
-            if let Ok(done) = time::timeout(Duration::from_secs(secs), io_and_wait).await {
-                done
-            } else {
-                terminate_process_group(&mut child).await;
-                return Err(SdkError::ChildTimeout {
-                    argv,
-                    timeout_secs: secs,
-                });
+    let status_res = {
+        let io_and_wait = async {
+            let (stdout_res, stderr_res, status_res) = tokio::join!(
+                read_bounded_into(stdout_pipe, cap, &mut stdout_bytes),
+                read_bounded_into(stderr_pipe, cap, &mut stderr_bytes),
+                child.wait(),
+            );
+            (stdout_res, stderr_res, status_res)
+        };
+        let deadline = spec.timeout_secs.filter(|&secs| secs > 0);
+        match deadline {
+            Some(secs) => {
+                if let Ok(done) = time::timeout(Duration::from_secs(secs), io_and_wait).await {
+                    done
+                } else {
+                    terminate_process_group(&mut child, pgid).await;
+                    pg_guard.disarm();
+                    return Err(SdkError::ChildTimeout {
+                        argv,
+                        timeout_secs: secs,
+                        stderr: String::from_utf8_lossy(&stderr_bytes).trim().to_owned(),
+                    });
+                }
             }
+            None => io_and_wait.await,
         }
-        None => io_and_wait.await,
     };
+    pg_guard.disarm();
 
-    let stdout_bytes = outcome.0.map_err(|source| SdkError::Io {
+    status_res.0.map_err(|source| SdkError::Io {
         path: spec.cwd.to_path_buf(),
         source,
     })?;
-    let stderr_bytes = outcome.1.map_err(|source| SdkError::Io {
+    status_res.1.map_err(|source| SdkError::Io {
         path: spec.cwd.to_path_buf(),
         source,
     })?;
-    let status = outcome.2.map_err(|source| SdkError::Io {
+    let status = status_res.2.map_err(|source| SdkError::Io {
         path: spec.cwd.to_path_buf(),
         source,
     })?;
@@ -161,15 +218,14 @@ pub async fn run_child(spec: &ChildSpec<'_>) -> Result<ChildOutput, SdkError> {
     })
 }
 
-async fn read_bounded<R>(pipe: Option<R>, cap: usize) -> io::Result<Vec<u8>>
+async fn read_bounded_into<R>(pipe: Option<R>, cap: usize, out: &mut Vec<u8>) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
 {
     let Some(mut reader) = pipe else {
-        return Ok(Vec::new());
+        return Ok(());
     };
-    let mut out = Vec::new();
-    let mut chunk = [0_u8; 4096];
+    let mut chunk = vec![0_u8; 4096];
     loop {
         let n = reader.read(&mut chunk).await?;
         if n == 0 {
@@ -183,19 +239,17 @@ where
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
-async fn terminate_process_group(child: &mut Child) {
+async fn terminate_process_group(child: &mut Child, pgid: Option<u32>) {
     #[cfg(unix)]
-    if let Some(raw_pid) = child.id()
+    if let Some(raw_pid) = pgid.or_else(|| child.id())
         && let Ok(signed) = i32::try_from(raw_pid)
         && let Some(pid) = Pid::from_raw(signed)
     {
         let _ = kill_process_group(pid, Signal::TERM);
-        if time::timeout(KILL_GRACE_PERIOD, child.wait()).await.is_ok() {
-            return;
-        }
+        let _ = time::timeout(KILL_GRACE_PERIOD, child.wait()).await;
         let _ = kill_process_group(pid, Signal::KILL);
     }
     let _ = child.kill().await;

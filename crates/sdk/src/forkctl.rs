@@ -29,9 +29,7 @@ pub struct ForkLagReport {
 
 #[derive(Debug, Deserialize)]
 struct RawForkctlStatus {
-    #[serde(default)]
     behind: u64,
-    #[serde(default)]
     ahead: u64,
     #[serde(default)]
     summary: Option<String>,
@@ -48,8 +46,16 @@ pub fn parse_forkctl_status_json(
     fork_repo: &str,
     stdout: &str,
 ) -> Result<ForkLagReport, SdkError> {
-    let raw: RawForkctlStatus =
+    let parsed: serde_json::Value =
         serde_json::from_str(stdout).map_err(|err| SdkError::ForkctlParse {
+            reason: err.to_string(),
+        })?;
+    let payload = parsed
+        .get("data")
+        .or_else(|| parsed.get("status"))
+        .unwrap_or(&parsed);
+    let raw: RawForkctlStatus =
+        serde_json::from_value(payload.clone()).map_err(|err| SdkError::ForkctlParse {
             reason: err.to_string(),
         })?;
     let summary = raw
@@ -92,6 +98,15 @@ pub async fn check_fork_lag(
             || catalog.root_dir.join(&repo.rel_path),
             |p| catalog.root_dir.join(p),
         );
+        if !cwd.exists() {
+            if fork.path.is_some() {
+                findings.push(CatalogFinding::MissingCheckout {
+                    repo_key: repo.key.clone(),
+                    path: cwd.display().to_string(),
+                });
+            }
+            continue;
+        }
         let output = run_child(
             &ChildSpec::builder()
                 .program(forkctl_bin)
