@@ -1,4 +1,6 @@
-//! Structured error types for `soro-sdk`.
+//! Error types for `soro-sdk`.
+
+use std::{io, path::PathBuf};
 
 use soro_core::CoreError;
 #[cfg(feature = "daemon")]
@@ -9,7 +11,7 @@ use soro_forge::ForgeError;
 use soro_git::GitError;
 use thiserror::Error;
 
-/// Top-level error returned by `soro-sdk` workspace orchestration.
+/// Error returned by `soro-sdk` operations.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SdkError {
@@ -18,20 +20,74 @@ pub enum SdkError {
     Core(#[from] CoreError),
     /// Git probing, push, or checkout error.
     #[cfg(feature = "git")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "git")))]
     #[error(transparent)]
     Git(#[from] GitError),
-    /// Forge API or mirror provisioning error.
+    /// Forge API or mirror setup error.
     #[cfg(feature = "forge")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "forge")))]
     #[error(transparent)]
     Forge(#[from] ForgeError),
     /// Background daemon error.
     #[cfg(feature = "daemon")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "daemon")))]
     #[error(transparent)]
     Daemon(#[from] DaemonError),
+    /// Named task was not declared in the catalog.
+    #[error("unknown task `{name}`")]
+    TaskNotFound {
+        /// Missing task name.
+        name: String,
+    },
+    /// Named target filter was not declared in the catalog.
+    #[error("unknown target `{name}`")]
+    TargetNotFound {
+        /// Missing target name.
+        name: String,
+    },
+    /// Explicit repo key filter did not match any repo in the catalog.
+    #[error("unknown repo `{key}`")]
+    RepoNotFound {
+        /// Missing repo key.
+        key: String,
+    },
+    /// Child process exited with a non-zero status or signal.
+    #[error("command `{}` failed ({status}): {stderr}", argv.join(" "))]
+    ChildFailed {
+        /// Program and arguments run.
+        argv: Vec<String>,
+        /// Exit code or signal text.
+        status: String,
+        /// Captured standard error output.
+        stderr: String,
+    },
+    /// Child process exceeded its timeout and was killed.
+    #[error("command `{}` timed out after {timeout_secs}s", argv.join(" "))]
+    ChildTimeout {
+        /// Program and arguments run.
+        argv: Vec<String>,
+        /// Timeout in seconds.
+        timeout_secs: u64,
+    },
+    /// Parsing `forkctl --format json` output failed.
+    #[error("parse forkctl json output: {reason}")]
+    ForkctlParse {
+        /// Short parse failure detail.
+        reason: String,
+    },
+    /// Local file read or write failed.
+    #[error("io error at {}: {source}", path.display())]
+    Io {
+        /// Path that failed.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: io::Error,
+    },
 }
 
 impl SdkError {
-    /// Returns the stable dot-namespaced error code for this failure.
+    /// Returns the error code for this failure.
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
@@ -42,6 +98,20 @@ impl SdkError {
             Self::Forge(err) => err.code(),
             #[cfg(feature = "daemon")]
             Self::Daemon(err) => err.code(),
+            Self::TaskNotFound { name: _ } => "soro.sdk.task_not_found",
+            Self::TargetNotFound { name: _ } => "soro.sdk.target_not_found",
+            Self::RepoNotFound { key: _ } => "soro.sdk.repo_not_found",
+            Self::ChildFailed {
+                argv: _,
+                status: _,
+                stderr: _,
+            } => "soro.sdk.child_failed",
+            Self::ChildTimeout {
+                argv: _,
+                timeout_secs: _,
+            } => "soro.sdk.child_timeout",
+            Self::ForkctlParse { reason: _ } => "soro.sdk.forkctl_parse",
+            Self::Io { path: _, source: _ } => "soro.sdk.io",
         }
     }
 }

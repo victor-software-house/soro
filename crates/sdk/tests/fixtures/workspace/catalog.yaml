@@ -1,0 +1,33 @@
+schema: 1
+catalog:
+  dir: repos
+  checkout: clone
+mirror:
+  org: acme-mirrors
+targets:
+  core: "kernel && !archived"
+tasks:
+  echo_key:
+    desc: Print repo key
+    cmd: ["sh", "-c", "printf '%s' \"$SORO_REPO_KEY\""]
+    parallel: true
+  missing_ok:
+    desc: Skip absent repos
+    cmd: "printf ok"
+    ignore_missing: true
+hooks:
+  post_sync:
+    - "printf 'synced:%s' \"$SORO_REPO_KEY\""
+repos:
+  alpha:
+    upstream: https://github.com/acme/alpha.git
+    tags: [kernel]
+    fork:
+      repo: acme-forks/alpha
+  beta:
+    upstream: https://github.com/acme/beta.git
+    tags: [kernel, archived]
+  remote_only:
+    upstream: https://github.com/acme/remote-only.git
+    checkout: remote
+    tags: [kernel]

@@ -3194,11 +3194,20 @@ dependencies = [
 name = "soro-sdk"
 version = "0.0.0"
 dependencies = [
+ "bok",
+ "ctl-fixture",
+ "insta",
+ "rstest",
+ "rustix",
+ "serde",
+ "serde_json",
  "soro-core",
  "soro-daemon",
  "soro-forge",
  "soro-git",
+ "tempfile",
  "thiserror 2.0.27",
+ "tokio",
 ]
 
 [[package]]
