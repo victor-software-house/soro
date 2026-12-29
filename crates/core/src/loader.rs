@@ -7,6 +7,7 @@ use std::{
 };
 
 use ctl_input::{ConfigSearch, Format, Input, LocatedConfig};
+use serde::Serialize;
 
 use crate::{
     error::CoreError,
@@ -19,7 +20,7 @@ use crate::{
 pub const CATALOG_STEM: &str = "catalog";
 
 /// One resolved repo anchored to its catalog file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedRepo {
     /// Repo key in the merged catalog.
     pub key: String,

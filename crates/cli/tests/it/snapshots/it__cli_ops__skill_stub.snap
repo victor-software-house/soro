@@ -1,0 +1,31 @@
+---
+source: crates/cli/tests/it/cli_ops.rs
+---
+---
+name: soro
+description: Sync Git workspaces, private mirrors, tasks, hooks, and background refresh caches from a declarative catalog file and lockfile.
+license: MIT
+compatibility: Requires `soro` on PATH.
+allowed-tools: Bash(soro:*)
+---
+
+# soro
+
+Sync Git workspaces, private mirrors, tasks, hooks, and background refresh caches from a declarative catalog file and lockfile.
+
+## Live guide
+
+Run `soro skill` directly without piping to load the current CLI guide.
+
+Confirm that output ends with `[soro:skill] end of guide` so you know nothing was truncated.
+
+If tool output is truncated, write it to a temporary file and read it in chunks:
+
+```sh
+soro skill > "${TMPDIR:-/tmp}/soro-skill.md"
+```
+
+## Deep dives and exact schemas
+
+- Run `soro skill <topic>` (or `soro skill --topics`) for deep-dive reference guides.
+- Run `soro describe <command> --json` or `soro <command> --help` for exact flags, defaults, and input schemas.

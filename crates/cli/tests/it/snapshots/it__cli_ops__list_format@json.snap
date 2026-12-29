@@ -1,0 +1,102 @@
+---
+source: crates/cli/tests/it/cli_ops.rs
+---
+{
+  "catalog_path": "<TMP>",
+  "repos": [
+    {
+      "key": "alpha",
+      "entry": {
+        "upstream": "https://github.com/acme/alpha.git",
+        "path": null,
+        "group": "core",
+        "tags": [
+          "rust",
+          "cli"
+        ],
+        "checkout": "clone",
+        "pin": "latest",
+        "sync": true,
+        "mirror": null,
+        "fork": null
+      },
+      "rel_path": "repos/alpha",
+      "source_file": "<TMP>",
+      "checkout": "clone",
+      "mirror": {
+        "org": null,
+        "name_pattern": "{name}",
+        "visibility": "private",
+        "actions": "disabled",
+        "custom_properties": {},
+        "branches": [
+          "$default"
+        ],
+        "tags": [
+          "**"
+        ],
+        "releases": {
+          "enabled": false,
+          "limit": 10,
+          "assets": [
+            "*"
+          ],
+          "max_asset_bytes": 2147483648
+        },
+        "policy": {
+          "on_diverged_branch": "archive",
+          "on_deleted_ref": "keep",
+          "on_moved_tag": "archive",
+          "on_upstream_deleted": "pause"
+        }
+      }
+    },
+    {
+      "key": "beta",
+      "entry": {
+        "upstream": "https://github.com/acme/beta.git",
+        "path": null,
+        "group": "tools",
+        "tags": [
+          "rust",
+          "archived"
+        ],
+        "checkout": "remote",
+        "pin": "latest",
+        "sync": true,
+        "mirror": null,
+        "fork": null
+      },
+      "rel_path": "repos/beta",
+      "source_file": "<TMP>",
+      "checkout": "remote",
+      "mirror": {
+        "org": null,
+        "name_pattern": "{name}",
+        "visibility": "private",
+        "actions": "disabled",
+        "custom_properties": {},
+        "branches": [
+          "$default"
+        ],
+        "tags": [
+          "**"
+        ],
+        "releases": {
+          "enabled": false,
+          "limit": 10,
+          "assets": [
+            "*"
+          ],
+          "max_asset_bytes": 2147483648
+        },
+        "policy": {
+          "on_diverged_branch": "archive",
+          "on_deleted_ref": "keep",
+          "on_moved_tag": "archive",
+          "on_upstream_deleted": "pause"
+        }
+      }
+    }
+  ]
+}

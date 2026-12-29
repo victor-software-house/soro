@@ -1,0 +1,6 @@
+---
+source: crates/cli/tests/it/cli_ops.rs
+---
+  status  ok
+  errors  0
+warnings  0

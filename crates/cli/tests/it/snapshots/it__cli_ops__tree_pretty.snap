@@ -1,0 +1,11 @@
+---
+source: crates/cli/tests/it/cli_ops.rs
+---
+root  <TMP>
+
+┌───────┬────────────────────────────┐
+│ group ┆ entry                      │
+╞═══════╪════════════════════════════╡
+│ core  ┆ alpha (clone, repos/alpha) │
+│ tools ┆ beta (remote, repos/beta)  │
+└───────┴────────────────────────────┘

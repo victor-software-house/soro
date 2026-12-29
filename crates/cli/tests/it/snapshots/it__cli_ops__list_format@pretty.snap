@@ -1,0 +1,9 @@
+---
+source: crates/cli/tests/it/cli_ops.rs
+---
+┌───────┬───────┬──────────┬─────────────┬────────┬────────────────┐
+│ repo  ┆ group ┆ checkout ┆ path        ┆ pin    ┆ tags           │
+╞═══════╪═══════╪══════════╪═════════════╪════════╪════════════════╡
+│ alpha ┆ core  ┆ clone    ┆ repos/alpha ┆ latest ┆ rust, cli      │
+│ beta  ┆ tools ┆ remote   ┆ repos/beta  ┆ latest ┆ rust, archived │
+└───────┴───────┴──────────┴─────────────┴────────┴────────────────┘

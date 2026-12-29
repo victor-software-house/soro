@@ -34,8 +34,19 @@ serde.workspace = true
 soro-sdk = { workspace = true, features = ["full"] }
 thiserror.workspace = true
 
+[dev-dependencies]
+ctl-fixture.workspace = true
+insta = { workspace = true, features = ["filters"] }
+rstest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc.workspace = true
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
 
 [lints]
 workspace = true
