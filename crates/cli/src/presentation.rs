@@ -8,8 +8,8 @@ use ctl_core::{
 };
 use serde::Serialize;
 use soro_sdk::{
-    CatalogFinding, FindingSeverity, ForkLagReport, InitSummary, LockSummary, RepoCommandReport,
-    RepoStatusRow, SyncSummary, core::ResolvedRepo, daemon::DaemonStatus,
+    CatalogFinding, FindingSeverity, ForkLagReport, InitSummary, LockSummary, ProbeFailure,
+    RepoCommandReport, RepoStatusRow, SyncSummary, core::ResolvedRepo, daemon::DaemonStatus,
 };
 
 /// Unified command output rendered by `ctl-core`.
@@ -265,6 +265,8 @@ pub(crate) struct CheckReport {
     pub(crate) error_count: usize,
     pub(crate) warning_count: usize,
     pub(crate) findings: Vec<CatalogFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) probe_failures: Vec<ProbeFailure>,
 }
 
 impl Present for CheckReport {
@@ -281,6 +283,24 @@ impl Present for CheckReport {
                 FindingSeverity::Warning => NoticeLevel::Warning,
             };
             doc = doc.notice(Notice::new(level, format_finding(finding)));
+        }
+        for failure in &self.probe_failures {
+            let level = match failure.severity() {
+                FindingSeverity::Error => NoticeLevel::Error,
+                FindingSeverity::Warning => NoticeLevel::Warning,
+            };
+            let msg = if failure.used_cached_tips {
+                format!(
+                    "repo `{}` live upstream probe failed ({}); compared cached remote tips",
+                    failure.repo_key, failure.reason
+                )
+            } else {
+                format!(
+                    "repo `{}` live upstream probe failed ({})",
+                    failure.repo_key, failure.reason
+                )
+            };
+            doc = doc.notice(Notice::new(level, msg));
         }
         doc
     }
@@ -328,18 +348,6 @@ fn format_finding(finding: &CatalogFinding) -> String {
         CatalogFinding::UpstreamDeleted { repo_key, url } => {
             format!("repo `{repo_key}` upstream is marked deleted ({url})")
         }
-        CatalogFinding::UpstreamProbeFailed {
-            repo_key,
-            reason,
-            used_cached_tips: true,
-        } => format!(
-            "repo `{repo_key}` live upstream probe failed ({reason}); compared cached remote tips"
-        ),
-        CatalogFinding::UpstreamProbeFailed {
-            repo_key,
-            reason,
-            used_cached_tips: false,
-        } => format!("repo `{repo_key}` live upstream probe failed ({reason})"),
         CatalogFinding::ForkLagging {
             repo_key,
             fork_repo,

@@ -26,7 +26,7 @@ use soro_core::{
 #[cfg(all(feature = "daemon", feature = "tasks"))]
 use soro_daemon::BoundDaemon;
 #[cfg(all(feature = "git", feature = "tasks"))]
-use soro_git::sync_gitmodules_file;
+use soro_git::{parse_gitmodules, sync_gitmodules_file};
 #[cfg(feature = "tasks")]
 use tokio::runtime::Builder as RuntimeBuilder;
 #[cfg(all(feature = "daemon", feature = "tasks"))]
@@ -37,7 +37,7 @@ use tokio::task::{Id as TaskId, JoinSet};
 #[cfg(all(feature = "git", feature = "tasks"))]
 use self::sync::sync_single_repo;
 #[cfg(all(feature = "git", feature = "tasks"))]
-pub use self::sync::{LiveBranchProbeReport, probe_live_branch_tips};
+pub use self::sync::{LiveBranchProbeReport, ProbeFailure, probe_live_branch_tips};
 use crate::{
     error::SdkError,
     findings::canonical_upstream,
@@ -420,19 +420,21 @@ fn lock_catalog_with_skip(
     let mut next_lock = CatalogLock::default();
 
     for repo in catalog.repos.values() {
+        if skip_head_keys.contains(&repo.key.as_str()) {
+            if let Some(entry) = existing.as_ref().and_then(|lock| lock.repos.get(&repo.key)) {
+                next_lock.repos.insert(repo.key.clone(), entry.clone());
+            }
+            continue;
+        }
         let prev = existing
             .as_ref()
             .and_then(|lock| lock.repos.get(&repo.key))
             .filter(|entry| {
                 canonical_upstream(&entry.upstream) == canonical_upstream(&repo.entry.upstream)
             });
-        let checkout_rev = if skip_head_keys.contains(&repo.key.as_str()) {
-            prev.and_then(|p| p.checkout_rev.clone())
-        } else {
-            let abs = catalog.root_dir.join(&repo.rel_path);
-            let (_, local_head) = inspect_git_checkout(repo.checkout, &abs)?;
-            local_head.or_else(|| prev.and_then(|p| p.checkout_rev.clone()))
-        };
+        let abs = catalog.root_dir.join(&repo.rel_path);
+        let (_, local_head) = inspect_git_checkout(repo.checkout, &abs)?;
+        let checkout_rev = local_head.or_else(|| prev.and_then(|p| p.checkout_rev.clone()));
         let tags = match prev {
             None => default_locked_tags(mode),
             Some(entry) => coerce_locked_tags(&entry.tags, mode, &path)?,
@@ -640,7 +642,7 @@ fn finalize_sync_state(
 ) -> Result<SyncSummary, SdkError> {
     let has_selected_submodules = ordered_rows
         .values()
-        .any(|row| row.checkout == CheckoutMode::Submodule);
+        .any(|row| row.checkout == CheckoutMode::Submodule && row.action != "skipped");
     let failed_keys: BTreeSet<String> = failed_by_idx.values().map(|(k, _)| k.clone()).collect();
     let skip_refs: Vec<&str> = failed_keys.iter().map(String::as_str).collect();
     let mut failures: Vec<String> = failed_by_idx
@@ -648,14 +650,11 @@ fn finalize_sync_state(
         .map(|(key, msg)| format!("{key}: {msg}"))
         .collect();
 
-    let submodule_entries = expected_submodule_entries(catalog);
-    let gitmodules_res =
-        if !request.dry_run && has_selected_submodules && !submodule_entries.is_empty() {
-            sync_gitmodules_file(&catalog.root_dir.join(".gitmodules"), &submodule_entries)
-                .map_err(SdkError::from)
-        } else {
-            Ok(false)
-        };
+    let gitmodules_res = if !request.dry_run && has_selected_submodules {
+        persist_gitmodules_preserving_failed(catalog, &failed_keys)
+    } else {
+        Ok(false)
+    };
     let lock_res = if !request.dry_run && !request.locked {
         lock_catalog_with_skip(catalog, None, LockWriteMode::Write, &skip_refs).map(|s| s.wrote)
     } else {
@@ -678,6 +677,42 @@ fn finalize_sync_state(
         failures.push(format!("catalog.lock: {err}"));
     }
     Err(SdkError::SyncPartialFailure { failures })
+}
+
+#[cfg(all(feature = "git", feature = "tasks"))]
+fn persist_gitmodules_preserving_failed(
+    catalog: &ResolvedCatalog,
+    failed_keys: &BTreeSet<String>,
+) -> Result<bool, SdkError> {
+    let mut entries = expected_submodule_entries(catalog);
+    let gm_path = catalog.root_dir.join(".gitmodules");
+    if !failed_keys.is_empty() {
+        let existing = match fs::read_to_string(&gm_path) {
+            Ok(text) => parse_gitmodules(&gm_path, &text)?,
+            Err(err) if err.kind() == ErrorKind::NotFound => BTreeMap::new(),
+            Err(source) => {
+                return Err(SdkError::Io {
+                    path: gm_path,
+                    source,
+                });
+            }
+        };
+        for key in failed_keys {
+            let Some(repo) = catalog.repos.get(key) else {
+                continue;
+            };
+            let path = repo.rel_path.display().to_string();
+            if let Some(prev_entry) = existing.get(&path) {
+                entries.insert(path, prev_entry.clone());
+            } else {
+                entries.remove(&path);
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Ok(false);
+    }
+    sync_gitmodules_file(&gm_path, &entries).map_err(SdkError::from)
 }
 
 /// Runs the `soro` Unix socket daemon until interrupted (`Ctrl+C`) or stopped

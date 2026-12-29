@@ -10,7 +10,7 @@ use anyhow::Result;
 use soro_sdk::{
     CatalogFinding, EnvPolicy, FindingSeverity, InitMode, InitRequest, InitSummary, LockWriteMode,
     RunOptions, SdkError, SyncRequest, SyncSummary, block_on, check_fork_lag,
-    check_pre_push_freshness, check_workspace_integrity,
+    check_pre_push_freshness_with_cached, check_workspace_integrity,
     core::{DaemonConfig, LockRefsMode, ResolvedCatalog, discover_catalog, load_catalog},
     daemon::{
         DaemonClient, DaemonServerConfig, ServiceSpec, install_service,
@@ -212,14 +212,16 @@ fn run_check(catalog: &ResolvedCatalog, args: &CheckArgs) -> Result<CheckReport>
         .collect();
     let mut findings = check_workspace_integrity(catalog, lock.as_ref())
         .map_err(|err| CliDiagnostic::from(err).into_anyhow())?;
+    let mut probe_failures = Vec::new();
     if let Some(locked) = lock.as_ref() {
         let probe = block_on(probe_live_branch_tips(catalog, locked, &selected_keys))
             .map_err(|err| CliDiagnostic::from(err).into_anyhow())?;
-        findings.extend(probe.findings);
-        findings.extend(check_pre_push_freshness(
+        probe_failures = probe.failures;
+        findings.extend(check_pre_push_freshness_with_cached(
             catalog,
             locked,
             &probe.live_branches,
+            &probe.cached_keys,
         ));
     }
     if args.forks {
@@ -235,11 +237,19 @@ fn run_check(catalog: &ResolvedCatalog, args: &CheckArgs) -> Result<CheckReport>
     let error_count = findings
         .iter()
         .filter(|f| f.severity() == FindingSeverity::Error)
-        .count();
+        .count()
+        + probe_failures
+            .iter()
+            .filter(|f| f.severity() == FindingSeverity::Error)
+            .count();
     let warning_count = findings
         .iter()
         .filter(|f| f.severity() == FindingSeverity::Warning)
-        .count();
+        .count()
+        + probe_failures
+            .iter()
+            .filter(|f| f.severity() == FindingSeverity::Warning)
+            .count();
     let ok = error_count == 0 && (!args.strict || warning_count == 0);
     Ok(CheckReport {
         ok,
@@ -247,6 +257,7 @@ fn run_check(catalog: &ResolvedCatalog, args: &CheckArgs) -> Result<CheckReport>
         error_count,
         warning_count,
         findings,
+        probe_failures,
     })
 }
 
@@ -274,11 +285,6 @@ fn finding_matches_keys(finding: &CatalogFinding, selected: &BTreeSet<String>) -
             upstream_oid: _,
         }
         | CatalogFinding::UpstreamDeleted { repo_key, url: _ }
-        | CatalogFinding::UpstreamProbeFailed {
-            repo_key,
-            reason: _,
-            used_cached_tips: _,
-        }
         | CatalogFinding::ForkLagging {
             repo_key,
             fork_repo: _,

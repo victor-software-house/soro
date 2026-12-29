@@ -9,28 +9,56 @@ use std::{
     sync::Arc,
 };
 
-use soro_core::{CatalogLock, CheckoutMode, ResolvedCatalog, ResolvedRepo};
+use serde::Serialize;
+use soro_core::{CatalogLock, CheckoutMode, RepoLockStatus, ResolvedCatalog, ResolvedRepo};
 use soro_git::{CheckoutOutcome, CheckoutSpec, gix, prepare_checkout};
 use tokio::task::{Id as TaskId, JoinSet};
 
 use crate::{
     error::SdkError,
-    findings::{CatalogFinding, canonical_upstream, pin_as_branch},
+    findings::{FindingSeverity, canonical_upstream, pin_as_branch},
     ops::{RepoSyncRow, SyncRequest},
-    process::{ChildSpec, EnvPolicy, run_child},
+    process::{ChildSpec, EnvPolicy, run_child, run_child_bounded},
     scheduler::WorkScheduler,
     tasks::{HookPhase, run_hooks},
 };
 
 const LS_REMOTE_PATTERN_CHUNK: usize = 100;
 
+/// One live upstream branch probe failure or cached fallback notice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ProbeFailure {
+    /// Repo key whose upstream probe failed.
+    pub repo_key: String,
+    /// Redacted failure summary.
+    pub reason: String,
+    /// True when local cached remote tips were used instead.
+    pub used_cached_tips: bool,
+}
+
+impl ProbeFailure {
+    /// Returns warning severity when cached tips exist, error otherwise.
+    #[must_use]
+    pub const fn severity(&self) -> FindingSeverity {
+        if self.used_cached_tips {
+            FindingSeverity::Warning
+        } else {
+            FindingSeverity::Error
+        }
+    }
+}
+
 /// Result of probing live upstream branch tips for a catalog check.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LiveBranchProbeReport {
     /// Live or cached branch tips keyed by repo key then branch name.
     pub live_branches: BTreeMap<String, BTreeMap<String, String>>,
-    /// Findings raised for probe errors, truncation, or cached fallbacks.
-    pub findings: Vec<CatalogFinding>,
+    /// Repo keys whose tips came from local cached `refs/remotes/origin/*`.
+    pub cached_keys: BTreeSet<String>,
+    /// Probe failures or cached fallback notices in deterministic key order.
+    pub failures: Vec<ProbeFailure>,
 }
 
 pub(super) async fn sync_single_repo(
@@ -400,6 +428,7 @@ pub async fn probe_live_branch_tips(
         let branch_names: Vec<String> = locked
             .repos
             .get(key)
+            .filter(|entry| entry.status != RepoLockStatus::UpstreamDeleted)
             .map_or_default(|entry| entry.branches.keys().cloned().collect());
         if branch_names.is_empty() {
             continue;
@@ -419,6 +448,7 @@ pub async fn probe_live_branch_tips(
     }
 
     let mut report = LiveBranchProbeReport::default();
+    let mut ordered_failures: BTreeMap<String, ProbeFailure> = BTreeMap::new();
     while let Some(joined) = join_set.join_next().await {
         match joined {
             Ok((key, _checkout_dir, Ok(branches))) => {
@@ -428,27 +458,35 @@ pub async fn probe_live_branch_tips(
                 let cached = read_local_remote_branch_tips(&checkout_dir);
                 let used_cached_tips = cached.is_some();
                 if let Some(tips) = cached {
+                    report.cached_keys.insert(key.clone());
                     report.live_branches.insert(key.clone(), tips);
                 }
-                report.findings.push(CatalogFinding::UpstreamProbeFailed {
-                    repo_key: key,
-                    reason,
-                    used_cached_tips,
-                });
+                ordered_failures.insert(
+                    key.clone(),
+                    ProbeFailure {
+                        repo_key: key,
+                        reason,
+                        used_cached_tips,
+                    },
+                );
             }
             Err(join_err) => {
                 let repo_key = task_keys
                     .get(&join_err.id())
                     .cloned()
                     .unwrap_or_else(|| "unknown".to_owned());
-                report.findings.push(CatalogFinding::UpstreamProbeFailed {
-                    repo_key,
-                    reason: format!("probe task failed: {join_err}"),
-                    used_cached_tips: false,
-                });
+                ordered_failures.insert(
+                    repo_key.clone(),
+                    ProbeFailure {
+                        repo_key,
+                        reason: format!("probe task failed: {join_err}"),
+                        used_cached_tips: false,
+                    },
+                );
             }
         }
     }
+    report.failures = ordered_failures.into_values().collect();
     report
 }
 
@@ -472,10 +510,10 @@ async fn probe_single_repo_tips(
             upstream.to_owned(),
         ];
         args.extend(chunk.iter().map(|branch| format!("refs/heads/{branch}")));
-        let out = scheduler
+        let bounded = scheduler
             .run_network(
                 host,
-                run_child(
+                run_child_bounded(
                     &ChildSpec::builder()
                         .program("git")
                         .args(&args)
@@ -487,11 +525,11 @@ async fn probe_single_repo_tips(
                 ),
             )
             .await
-            .map_err(|err| err.to_string())?;
-        if out.truncated {
+            .map_err(|err| format_probe_error(&err, upstream))?;
+        if bounded.truncated {
             return Err("git ls-remote output exceeded byte cap".to_owned());
         }
-        for line in out.stdout.lines() {
+        for line in bounded.output.stdout.lines() {
             if let Some((oid, ref_name)) = line.split_once('\t')
                 && let Some(branch) = ref_name.strip_prefix("refs/heads/")
                 && requested.contains(branch)
@@ -501,6 +539,49 @@ async fn probe_single_repo_tips(
         }
     }
     Ok(branches)
+}
+
+fn format_probe_error(err: &SdkError, upstream: &str) -> String {
+    if let SdkError::ChildFailed {
+        argv: _,
+        status,
+        stderr,
+    } = err
+    {
+        let safe_stderr = redact_userinfo(&stderr.replace(upstream, "<upstream>"));
+        format!("git ls-remote failed ({status}): {safe_stderr}")
+    } else if let SdkError::ChildTimeout {
+        argv: _,
+        timeout_secs,
+        stderr: _,
+    } = err
+    {
+        format!("git ls-remote timed out after {timeout_secs}s")
+    } else {
+        redact_userinfo(&err.to_string().replace(upstream, "<upstream>"))
+    }
+}
+
+fn redact_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after_scheme)) = rest.split_once("://") {
+        out.push_str(before);
+        out.push_str("://");
+        let auth_end = after_scheme
+            .find(['/', ' ', '\t', '\n', '"', '\''])
+            .unwrap_or(after_scheme.len());
+        let (authority, tail) = after_scheme.split_at(auth_end);
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            out.push_str("***@");
+            out.push_str(host);
+        } else {
+            out.push_str(authority);
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn read_local_remote_branch_tips(checkout_dir: &Path) -> Option<BTreeMap<String, String>> {

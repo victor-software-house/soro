@@ -468,8 +468,9 @@ mod phase6_hardening_tests {
     };
     use soro_sdk::{
         CatalogFinding, ChildSpec, EnvPolicy, FindingSeverity, RepoFilter, SyncRequest,
-        check_pre_push_freshness, lockfile_path, probe_live_branch_tips, read_lockfile, run_child,
-        sync_catalog, write_lockfile_atomic,
+        check_pre_push_freshness, check_pre_push_freshness_with_cached, lockfile_path,
+        probe_live_branch_tips, read_lockfile, run_child_bounded, sync_catalog,
+        write_lockfile_atomic,
     };
 
     use crate::common::{stage_mixed_sync_and_probe_workspace, temp_workspace};
@@ -532,25 +533,7 @@ mod phase6_hardening_tests {
         );
     }
 
-    #[tokio::test]
-    async fn live_probe_uses_exact_ref_patterns_and_surfaces_probe_failures() {
-        let (dir, _) = stage_mixed_sync_and_probe_workspace();
-        let mut catalog =
-            load_catalog(&dir.path().join("catalog.yaml")).expect("loads probe catalog");
-        let _ = sync_catalog(
-            &catalog,
-            &SyncRequest {
-                filter: RepoFilter::builder()
-                    .only_repos(&["good".to_owned()])
-                    .build(),
-                dry_run: false,
-                locked: false,
-                run_hooks: false,
-            },
-        )
-        .await
-        .expect("syncs good repo");
-
+    fn build_probe_lock(catalog: &soro_core::ResolvedCatalog) -> CatalogLock {
         let mut lock = CatalogLock::default();
         for key in ["good", "bad_a"] {
             lock.repos.insert(
@@ -577,6 +560,29 @@ mod phase6_hardening_tests {
                 },
             );
         }
+        lock
+    }
+
+    #[tokio::test]
+    async fn live_probe_uses_exact_ref_patterns_and_surfaces_probe_failures() {
+        let (dir, _) = stage_mixed_sync_and_probe_workspace();
+        let mut catalog =
+            load_catalog(&dir.path().join("catalog.yaml")).expect("loads probe catalog");
+        let _ = sync_catalog(
+            &catalog,
+            &SyncRequest {
+                filter: RepoFilter::builder()
+                    .only_repos(&["good".to_owned()])
+                    .build(),
+                dry_run: false,
+                locked: false,
+                run_hooks: false,
+            },
+        )
+        .await
+        .expect("syncs good repo");
+
+        let mut lock = build_probe_lock(&catalog);
         let selected: BTreeSet<String> = ["good".to_owned(), "bad_a".to_owned()].into();
         let report = probe_live_branch_tips(&catalog, &lock, &selected).await;
 
@@ -589,15 +595,12 @@ mod phase6_hardening_tests {
             "exact pattern excludes feature/main"
         );
         assert!(
-            report.findings.iter().any(|f| matches!(
-                f,
-                CatalogFinding::UpstreamProbeFailed {
-                    repo_key,
-                    reason: _,
-                    used_cached_tips: false,
-                } if repo_key == "bad_a" && f.severity() == FindingSeverity::Error
-            )),
-            "unreachable repo without checkout emits error finding"
+            report.failures.iter().any(|f| {
+                f.repo_key == "bad_a"
+                    && !f.used_cached_tips
+                    && f.severity() == FindingSeverity::Error
+            }),
+            "unreachable repo without checkout emits error failure"
         );
 
         let freshness = check_pre_push_freshness(&catalog, &lock, &report.live_branches);
@@ -619,15 +622,43 @@ mod phase6_hardening_tests {
         let cached_report =
             probe_live_branch_tips(&catalog, &lock, &BTreeSet::from(["good".to_owned()])).await;
         assert!(
-            cached_report.findings.iter().any(|f| matches!(
-                f,
-                CatalogFinding::UpstreamProbeFailed {
-                    repo_key,
-                    reason: _,
-                    used_cached_tips: true,
-                } if repo_key == "good" && f.severity() == FindingSeverity::Warning
-            )),
+            cached_report.cached_keys.contains("good"),
+            "cached_keys tracks fallback repo"
+        );
+        assert!(
+            cached_report.failures.iter().any(|f| {
+                f.repo_key == "good"
+                    && f.used_cached_tips
+                    && f.severity() == FindingSeverity::Warning
+            }),
             "unreachable repo with local checkout warns and uses cached tips"
+        );
+
+        let cached_freshness = check_pre_push_freshness_with_cached(
+            &catalog,
+            &lock,
+            &cached_report.live_branches,
+            &cached_report.cached_keys,
+        );
+        assert!(
+            !cached_freshness.iter().any(|f| matches!(
+                f,
+                CatalogFinding::MirrorBehind {
+                    repo_key: _,
+                    branch: _,
+                    mirror_oid: _,
+                    upstream_oid,
+                } if upstream_oid == "<deleted>"
+            )),
+            "cached fallback does not fabricate deleted branch errors"
+        );
+
+        lock.repos.get_mut("bad_a").expect("bad_a").status = RepoLockStatus::UpstreamDeleted;
+        let deleted_report =
+            probe_live_branch_tips(&catalog, &lock, &BTreeSet::from(["bad_a".to_owned()])).await;
+        assert!(
+            deleted_report.failures.is_empty(),
+            "known UpstreamDeleted repo is skipped by live probe"
         );
     }
 
@@ -635,7 +666,7 @@ mod phase6_hardening_tests {
     async fn run_child_sets_truncated_flag_when_output_exceeds_cap() {
         let dir = temp_workspace();
         let empty_env = BTreeMap::new();
-        let trunc = run_child(
+        let trunc = run_child_bounded(
             &ChildSpec::builder()
                 .program("sh")
                 .args(&["-c".to_owned(), "printf '0123456789'".to_owned()])

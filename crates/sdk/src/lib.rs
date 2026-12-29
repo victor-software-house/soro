@@ -43,12 +43,12 @@ pub use crate::forkctl::{ForkLagReport, check_fork_lag, parse_forkctl_status_jso
 #[cfg(all(feature = "daemon", feature = "tasks"))]
 pub use crate::ops::serve_daemon;
 #[cfg(all(feature = "git", feature = "tasks"))]
-pub use crate::ops::{LiveBranchProbeReport, probe_live_branch_tips, sync_catalog};
+pub use crate::ops::{LiveBranchProbeReport, ProbeFailure, probe_live_branch_tips, sync_catalog};
 pub use crate::{
     error::SdkError,
     findings::{
         CatalogFinding, FindingSeverity, canonical_upstream, check_catalog_lock_drift,
-        check_pre_push_freshness, check_workspace_integrity,
+        check_pre_push_freshness, check_pre_push_freshness_with_cached, check_workspace_integrity,
     },
     lock_io::{LOCKFILE_NAME, lockfile_path, read_lockfile, write_lockfile_atomic},
     ops::{
@@ -59,7 +59,10 @@ pub use crate::{
 #[cfg(feature = "tasks")]
 pub use crate::{
     ops::{SyncRequest, block_on, inspect_status},
-    process::{ChildOutput, ChildSpec, DEFAULT_MAX_OUTPUT_BYTES, EnvPolicy, run_child},
+    process::{
+        BoundedChildOutput, ChildOutput, ChildSpec, DEFAULT_MAX_OUTPUT_BYTES, EnvPolicy, run_child,
+        run_child_bounded,
+    },
     scheduler::WorkScheduler,
     tasks::{
         HookPhase, RepoCommandReport, RepoFilter, RunOptions, exec_command, run_hooks, run_task,

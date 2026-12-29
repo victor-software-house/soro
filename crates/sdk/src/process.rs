@@ -103,6 +103,14 @@ pub struct ChildOutput {
     pub stdout: String,
     /// Captured UTF-8 stderr (truncated to `max_output_bytes`).
     pub stderr: String,
+}
+
+/// Captured child process output paired with truncation status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct BoundedChildOutput {
+    /// Captured exit code, stdout, and stderr.
+    pub output: ChildOutput,
     /// True when stdout or stderr exceeded `max_output_bytes` and was capped.
     pub truncated: bool,
 }
@@ -117,6 +125,17 @@ pub struct ChildOutput {
 /// Returns [`SdkError::Io`] if spawning fails, [`SdkError::ChildTimeout`] if
 /// the timeout expires, or [`SdkError::ChildFailed`] on non-zero exit status.
 pub async fn run_child(spec: &ChildSpec<'_>) -> Result<ChildOutput, SdkError> {
+    run_child_bounded(spec).await.map(|res| res.output)
+}
+
+/// Runs one child process and also reports whether captured output hit the
+/// byte cap.
+///
+/// # Errors
+///
+/// Returns [`SdkError::Io`] if spawning fails, [`SdkError::ChildTimeout`] if
+/// the timeout expires, or [`SdkError::ChildFailed`] on non-zero exit status.
+pub async fn run_child_bounded(spec: &ChildSpec<'_>) -> Result<BoundedChildOutput, SdkError> {
     let mut argv = Vec::with_capacity(spec.args.len() + 1);
     argv.push(spec.program.to_owned());
     argv.extend(spec.args.iter().cloned());
@@ -213,10 +232,12 @@ pub async fn run_child(spec: &ChildSpec<'_>) -> Result<ChildOutput, SdkError> {
         });
     }
 
-    Ok(ChildOutput {
-        exit_code: status.code(),
-        stdout,
-        stderr,
+    Ok(BoundedChildOutput {
+        output: ChildOutput {
+            exit_code: status.code(),
+            stdout,
+            stderr,
+        },
         truncated: stdout_truncated || stderr_truncated,
     })
 }
