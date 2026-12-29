@@ -121,7 +121,7 @@ Every limit has a tested default, a config override, and a disable path where sa
 | Per-host concurrency | `6` | `catalog.concurrency.per_host` | `0` (uncapped) |
 | Local concurrency | `available_parallelism()` | `catalog.concurrency.local` | n/a (`>= 1`) |
 | HTTP connect and idle-read timeout | `30s` | `catalog.timeouts.http` | `0` (none) |
-| Pack and release transfer timeout | `300s` | `catalog.timeouts.transfer` | `0` (none) |
+| Pack and release total transfer timeout | `0` (none; stalls use `catalog.timeouts.http`) | `catalog.timeouts.transfer` | `0` (none) |
 | Task/hook timeout | `300s` | `tasks.<name>.timeout`, `--timeout` | `0` (none) |
 | Release asset size cap | `2 GiB` | `mirror.releases.max_asset_bytes` | `0` (uncapped) |
 | Daemon refresh interval | `300s` | `daemon.refresh_secs` | `0` (on-demand only) |
