@@ -548,4 +548,209 @@ mod github_tests {
             .expect_err("omitted alias must fail");
         assert_eq!(err.code(), "soro.forge.github", "omitted alias code");
     }
+
+    #[tokio::test]
+    async fn graphql_errors_and_pagination_decode_failures_surface() {
+        let server = MockServer::start().await;
+        let (client, _) = test_client(&server);
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("rate-limited"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {},
+                "errors": [
+                    { "type": "NOT_FOUND", "message": "ignored" },
+                    { "type": "RATE_LIMITED", "message": "secondary limit" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let target = GitHubProbeTarget::builder()
+            .repo_key("rate-limited".to_owned())
+            .owner("acme".to_owned())
+            .repo("rate-limited".to_owned())
+            .branch_patterns(vec!["$default".to_owned()])
+            .tag_patterns(vec!["**".to_owned()])
+            .asset_patterns(vec!["*".to_owned()])
+            .build();
+        let rl_err = probe_github_batch(&client, &[target], DEFAULT_PROBE_CHUNK_SIZE)
+            .await
+            .expect_err("rate limit error must fail");
+        assert_eq!(rl_err.code(), "soro.forge.github", "rate limit error code");
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("missing-cursor"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "r0": {
+                        "databaseId": 77,
+                        "nameWithOwner": "acme/missing-cursor",
+                        "url": "https://github.com/acme/missing-cursor",
+                        "isArchived": false,
+                        "defaultBranchRef": { "name": "main" },
+                        "branches": {
+                            "nodes": [],
+                            "pageInfo": { "hasNextPage": true, "endCursor": null }
+                        }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let bad_cursor = GitHubProbeTarget::builder()
+            .repo_key("missing-cursor".to_owned())
+            .owner("acme".to_owned())
+            .repo("missing-cursor".to_owned())
+            .branch_patterns(vec!["*".to_owned()])
+            .tag_patterns(vec![])
+            .asset_patterns(vec![])
+            .build();
+        let cursor_err = probe_github_batch(&client, &[bad_cursor], DEFAULT_PROBE_CHUNK_SIZE)
+            .await
+            .expect_err("missing endCursor must fail");
+        assert_eq!(cursor_err.code(), "soro.forge.github", "cursor error code");
+    }
+
+    #[tokio::test]
+    async fn graphql_asset_pagination_omitted_connection_fails() {
+        let server = MockServer::start().await;
+        let (client, _) = test_client(&server);
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("bad-assets"))
+            .and(body_string_contains("releases("))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "r0": {
+                        "databaseId": 88,
+                        "nameWithOwner": "acme/bad-assets",
+                        "url": "https://github.com/acme/bad-assets",
+                        "isArchived": false,
+                        "defaultBranchRef": { "name": "main" },
+                        "branches": { "nodes": [], "pageInfo": { "hasNextPage": false } },
+                        "releases": {
+                            "nodes": [{
+                                "tagName": "v1.0.0",
+                                "isDraft": false,
+                                "isPrerelease": false,
+                                "releaseAssets": {
+                                    "nodes": [],
+                                    "pageInfo": { "hasNextPage": true, "endCursor": "c1" }
+                                }
+                            }]
+                        }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains(r#"after: "c1""#))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": { "repository": { "release": {} } }
+            })))
+            .mount(&server)
+            .await;
+
+        let bad_assets = GitHubProbeTarget::builder()
+            .repo_key("bad-assets".to_owned())
+            .owner("acme".to_owned())
+            .repo("bad-assets".to_owned())
+            .branch_patterns(vec!["$default".to_owned()])
+            .tag_patterns(vec![])
+            .asset_patterns(vec!["*".to_owned()])
+            .build();
+        let assets_err = probe_github_batch(&client, &[bad_assets], DEFAULT_PROBE_CHUNK_SIZE)
+            .await
+            .expect_err("omitted releaseAssets must fail");
+        assert_eq!(assets_err.code(), "soro.forge.github", "assets error code");
+    }
+
+    #[tokio::test]
+    async fn release_sync_handles_create_and_download_errors() {
+        let server = MockServer::start().await;
+        let (client, allowed) = test_client(&server);
+        let matcher = GlobMatcher::compile(["*.tar.gz"], None).expect("compiles matcher");
+
+        Mock::given(method("POST"))
+            .and(path("/repos/acme-mirrors/fail-create/releases"))
+            .respond_with(ResponseTemplate::new(422).set_body_string("already exists"))
+            .mount(&server)
+            .await;
+
+        let create_err = sync_release(
+            &client,
+            &ReleaseSyncRequest::builder()
+                .owner("acme-mirrors")
+                .repo("fail-create")
+                .tag("v1.0.0")
+                .create_release()
+                .allowed_hosts(&allowed)
+                .assets(&[])
+                .asset_matcher(&matcher)
+                .build(),
+        )
+        .await
+        .expect_err("422 release create fails");
+        assert_eq!(create_err.code(), "soro.forge.github", "create error code");
+
+        Mock::given(method("POST"))
+            .and(path("/repos/acme-mirrors/no-id/releases"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "tag_name": "v1.0.0"
+            })))
+            .mount(&server)
+            .await;
+
+        let no_id_err = sync_release(
+            &client,
+            &ReleaseSyncRequest::builder()
+                .owner("acme-mirrors")
+                .repo("no-id")
+                .tag("v1.0.0")
+                .create_release()
+                .allowed_hosts(&allowed)
+                .assets(&[])
+                .asset_matcher(&matcher)
+                .build(),
+        )
+        .await
+        .expect_err("missing release id fails");
+        assert_eq!(no_id_err.code(), "soro.forge.github", "missing id code");
+
+        Mock::given(method("GET"))
+            .and(path("/downloads/broken.tar.gz"))
+            .respond_with(ResponseTemplate::new(502).set_body_string("bad gateway"))
+            .mount(&server)
+            .await;
+
+        let broken_assets = vec![SourceReleaseAsset {
+            name: "broken.tar.gz".to_owned(),
+            size_bytes: 12,
+            download_url: format!("{}/downloads/broken.tar.gz", server.uri()),
+        }];
+        let dl_err = sync_release(
+            &client,
+            &ReleaseSyncRequest::builder()
+                .owner("acme-mirrors")
+                .repo("demo")
+                .tag("v1.0.0")
+                .existing_release_id(9001)
+                .uploads_base_url(server.uri().as_str())
+                .allowed_hosts(&allowed)
+                .assets(&broken_assets)
+                .asset_matcher(&matcher)
+                .build(),
+        )
+        .await
+        .expect_err("502 asset download fails");
+        assert_eq!(dl_err.code(), "soro.forge.github", "download error code");
+    }
 }

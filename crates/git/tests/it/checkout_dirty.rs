@@ -290,6 +290,24 @@ fn dirty_check_detects_missing_tracked_file_and_ignored_parent_with_tracked_chil
         is_worktree_dirty(&repo).expect("missing tracked file detected"),
         "deleted tracked file makes repo dirty"
     );
+}
+
+#[rstest]
+fn prepare_checkout_handles_submodule_mode_and_bare_dirty_check() {
+    let dir = temp_workspace();
+    let bare_dir = dir.path().join("bare.git");
+    let _ = prepare_checkout(
+        &CheckoutSpec::builder()
+            .target_dir(&bare_dir)
+            .remote_url("https://github.com/acme/bare.git")
+            .mode(CheckoutMode::Bare)
+            .build(),
+    )
+    .expect("bare init succeeds");
+    assert!(
+        !is_worktree_dirty(&bare_dir).expect("bare repo dirty check"),
+        "bare repository is never dirty"
+    );
 
     let sub_dir = dir.path().join("submod-checkout");
     let sub_out = prepare_checkout(
@@ -325,6 +343,70 @@ fn dirty_check_detects_missing_tracked_file_and_ignored_parent_with_tracked_chil
             mode: CheckoutMode::Submodule,
         },
         "submodule checkout ready on second pass"
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+fn dirty_check_covers_auto_text_binary_heuristic_force_text_and_symlinks() {
+    let dir = temp_workspace();
+    let repo = dir.path().join("auto-attrs");
+    write_test_file(
+        &repo.join(".gitattributes"),
+        &fixture!("sample.gitattributes").text(),
+    );
+    write_test_file(&repo.join("doc.auto"), "hello\n");
+    write_test_file(&repo.join("forced.force"), "alpha\n");
+    write_test_file(&repo.join("nul.auto"), "a\0b\n");
+    write_test_file(&repo.join("lonecr.auto"), "a\rb\n");
+    write_test_file(&repo.join("ctrl.auto"), "ab\x07\x07\n");
+    write_test_file(&repo.join("asset.lfs"), "pointer\n");
+    make_symlink("doc.auto", &repo.join("doc.link"));
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+
+    write_test_file(&repo.join("doc.auto"), "hello\r\n");
+    write_test_file(&repo.join("forced.force"), "alpha\r\n");
+    assert!(
+        !is_worktree_dirty(&repo).expect("auto text and force text normalize CRLF"),
+        "plain text under text=auto and text normalizes CRLF"
+    );
+
+    write_test_file(&repo.join("nul.auto"), "a\0b\r\n");
+    assert!(
+        is_worktree_dirty(&repo).expect("nul binary check"),
+        "NUL byte marks text=auto file binary"
+    );
+    write_test_file(&repo.join("nul.auto"), "a\0b\n");
+
+    write_test_file(&repo.join("lonecr.auto"), "a\rb\r\n");
+    assert!(
+        is_worktree_dirty(&repo).expect("lone CR binary check"),
+        "lone CR marks text=auto file binary"
+    );
+    write_test_file(&repo.join("lonecr.auto"), "a\rb\n");
+
+    write_test_file(&repo.join("ctrl.auto"), "ab\x07\x07\r\n");
+    assert!(
+        is_worktree_dirty(&repo).expect("nonprintable ratio check"),
+        "high nonprintable share marks text=auto file binary"
+    );
+    write_test_file(&repo.join("ctrl.auto"), "ab\x07\x07\n");
+
+    write_test_file(&repo.join("asset.lfs"), "modified-pointer\n");
+    assert!(
+        is_worktree_dirty(&repo).expect("filter file modified"),
+        "modified external filter file is dirty"
+    );
+    write_test_file(&repo.join("asset.lfs"), "pointer\n");
+
+    remove_test_file(&repo.join("doc.link"));
+    make_symlink("forced.force", &repo.join("doc.link"));
+    assert!(
+        is_worktree_dirty(&repo).expect("symlink target change"),
+        "repointed symlink makes worktree dirty"
     );
 }
 

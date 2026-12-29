@@ -284,6 +284,42 @@ fn entry_differs(
     }
 }
 
+const BINARY_SNIFF_LIMIT: usize = 8000;
+
+/// Checks if the first 8000 bytes look binary, matching Git.
+fn looks_binary(data: &[u8]) -> bool {
+    let limit = data.len().min(BINARY_SNIFF_LIMIT);
+    let sample = data.get(..limit).unwrap_or(data);
+    let mut printable = 0_usize;
+    let mut nonprintable = 0_usize;
+    let mut idx = 0_usize;
+    while let Some(&byte) = sample.get(idx) {
+        match byte {
+            0 => return true,
+            b'\r' => {
+                if data.get(idx + 1) == Some(&b'\n') {
+                    printable += 1;
+                    idx += 2;
+                    continue;
+                }
+                return true;
+            }
+            b'\n' | b'\t' | 0x08 | 0x0c | 0x1b => {
+                printable += 1;
+            }
+            0x1a if idx + 1 == data.len() => {}
+            0x01..=0x1f | 0x7f => {
+                nonprintable += 1;
+            }
+            _ => {
+                printable += 1;
+            }
+        }
+        idx += 1;
+    }
+    (printable >> 7) < nonprintable
+}
+
 fn file_blob_differs(
     ctx: &WalkContext<'_>,
     policy: Option<AttrPolicy>,
@@ -308,7 +344,7 @@ fn file_blob_differs(
             Ok(hash_blob(ctx.repo, &normalized, tracked.oid)? != tracked.oid)
         }
         Some(AttrPolicy::AutoText) => {
-            if data.contains(&0) {
+            if looks_binary(&data) {
                 Ok(true)
             } else {
                 let normalized = normalize_crlf_bytes(&data);
@@ -316,7 +352,7 @@ fn file_blob_differs(
             }
         }
         None => {
-            if ctx.normalize_crlf && !data.contains(&0) {
+            if ctx.normalize_crlf && !looks_binary(&data) {
                 let normalized = normalize_crlf_bytes(&data);
                 Ok(hash_blob(ctx.repo, &normalized, tracked.oid)? != tracked.oid)
             } else {

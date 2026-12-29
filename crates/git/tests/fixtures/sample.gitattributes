@@ -1,3 +1,6 @@
 *.crlf text eol=crlf
 *.bin binary
 *.lfs filter=lfs
+*.auto text=auto
+*.force text
+
