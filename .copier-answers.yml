@@ -1,5 +1,5 @@
 # Changes here will be overwritten by Copier; edit with `copier update --data`.
-_commit: v0.0.265
+_commit: v0.0.266
 _src_path: https://github.com/victor-software-house/templates.git
 build_os: linux
 cargo_min_publish_age: 3 days
@@ -8,22 +8,73 @@ cargo_trusted_owners:
 ci_runner: github-hosted
 clippy_disallowed_methods: []
 clippy_disallowed_types: []
-crate_categories:
-- command-line-utilities
-- development-tools
-crate_keywords:
-- git
-- mirror
-- workspace
-- catalog
-- cli
-crate_name: soro
 default_branch: main
-deny_bans: []
+deny_bans:
+-   crate: ctl-git
+    reason: Git protocol and checkout operations stay isolated in soro-git
+    wrappers:
+    - soro-git
+-   crate: gix
+    reason: pure-Rust Git access stays isolated in ctl-git (and soro-git once added)
+    wrappers:
+    - ctl-git
+-   crate: ctl-forge
+    reason: forge GraphQL and REST APIs stay isolated in soro-forge
+    wrappers:
+    - soro-forge
+-   crate: reqwest
+    reason: HTTP/TLS stack stays isolated in ctl-forge and ctl-git
+    wrappers:
+    - ctl-forge
+    - ctl-git
+-   crate: unixd
+    reason: daemon runtime and socket transport stay isolated in soro-daemon
+    wrappers:
+    - soro-daemon
+-   crate: unixd-os
+    reason: OS socket and flock helpers stay isolated behind unixd
+    wrappers:
+    - unixd
+    - unixd-cache
+    - unixd-protocol
+    - unixd-service
+    - unixd-tokio
+-   crate: unixd-cache
+    reason: daemon cache stays isolated behind unixd
+    wrappers:
+    - unixd
+-   crate: unixd-service
+    reason: launchd and systemd service rendering stays isolated behind unixd
+    wrappers:
+    - unixd
+-   crate: tokio
+    reason: soro-core stays synchronous; tokio stays isolated to transport and daemon
+        crates
+    wrappers:
+    - reqwest
+    - hyper
+    - hyper-rustls
+    - hyper-util
+    - js-sys
+    - tokio-rustls
+    - tokio-util
+    - tower
+    - unixd-tokio
 deny_ignore: []
-deny_licenses: []
-description: Declarative multi-repo workspace catalog, mirror sync, task runner, and
-    background daemon
+deny_licenses:
+-   license: BSD-3-Clause
+    reason: subtle and aws-lc-sys (TLS via reqwest/rustls)
+-   license: ISC
+    reason: aws-lc-rs, rustls-webpki, and untrusted (TLS via reqwest/rustls)
+-   license: MIT-0
+    reason: aws-lc-sys 0.48 (TLS via reqwest/rustls)
+-   license: Zlib
+    reason: zlib-rs (flate2/gix-zlib) and foldhash (gix)
+-   license: CDLA-Permissive-2.0
+    reason: webpki-root-certs (CA roots via reqwest/rustls)
+-   license: MPL-2.0
+    reason: cynic 3.14 (GitHub GraphQL via ctl-forge); file-level weak copyleft leaves
+        soro MIT
 feature_sets: []
 generated_paths: []
 github_owner: victor-software-house

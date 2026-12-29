@@ -1,0 +1,29 @@
+[package]
+name = "soro-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Per-user unixd background refresh daemon and socket client for soro"
+keywords = ["daemon", "unix-socket", "cache", "workspace"]
+categories = ["development-tools"]
+autotests = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cap-lints", "warn"]
+
+[features]
+default = ["client"]
+client = ["unixd/client"]
+server = ["unixd/rpc", "unixd/mux", "unixd/cache", "unixd/service", "unixd/tokio"]
+full = ["client", "server"]
+
+[dependencies]
+soro-core.workspace = true
+thiserror.workspace = true
+unixd.workspace = true
+
+[lints]
+workspace = true

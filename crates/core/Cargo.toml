@@ -1,0 +1,25 @@
+[package]
+name = "soro-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sans-IO catalog manifest, lockfile, target filters, and sync planner for soro"
+keywords = ["git", "mirror", "workspace", "catalog"]
+categories = ["development-tools", "config"]
+autotests = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cap-lints", "warn"]
+
+[features]
+default = []
+
+[dependencies]
+bok = { workspace = true, features = ["enum-str"] }
+thiserror.workspace = true
+
+[lints]
+workspace = true

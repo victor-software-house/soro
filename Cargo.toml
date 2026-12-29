@@ -1,5 +1,12 @@
 [workspace]
-members = ["crates/*"]
+members = [
+  "crates/cli",
+  "crates/core",
+  "crates/daemon",
+  "crates/forge",
+  "crates/git",
+  "crates/sdk",
+]
 resolver = "3"
 
 [workspace.package]
@@ -9,6 +16,33 @@ rust-version = "1.101.0"
 license = "MIT"
 repository = "https://github.com/victor-software-house/soro"
 readme = "README.md"
+
+[workspace.dependencies]
+anyhow = { version = "1.0.105", default-features = false, features = ["std"] }
+bok = { version = "0.0.5", default-features = false }
+clap = { version = "4.6.10", default-features = false, features = [
+  "std",
+  "derive",
+  "env",
+  "error-context",
+] }
+ctl-core = { version = "=0.9.0-rc.26", default-features = false }
+ctl-forge = { version = "=0.9.0-rc.26", default-features = false }
+ctl-git = { version = "=0.9.0-rc.26", default-features = false }
+mimalloc = { version = "0.1.52", default-features = false }
+serde = { version = "1.0.230", default-features = false, features = [
+  "derive",
+  "std",
+] }
+soro-core = { path = "crates/core", version = "=0.0.0", default-features = false }
+soro-daemon = { path = "crates/daemon", version = "=0.0.0", default-features = false }
+soro-forge = { path = "crates/forge", version = "=0.0.0", default-features = false }
+soro-git = { path = "crates/git", version = "=0.0.0", default-features = false }
+soro-sdk = { path = "crates/sdk", version = "=0.0.0", default-features = false }
+thiserror = { version = "2.0.24", default-features = false, features = [
+  "std",
+] }
+unixd = { version = "0.1.0-rc.3", default-features = false }
 
 [workspace.lints.rust]
 # deny instead of forbid, because forbid refuses the item-level

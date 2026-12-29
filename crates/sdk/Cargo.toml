@@ -1,0 +1,34 @@
+[package]
+name = "soro-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Public workspace SDK, scheduler, task runner, hooks, and facade for soro"
+keywords = ["git", "mirror", "workspace", "catalog", "sdk"]
+categories = ["development-tools"]
+autotests = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cap-lints", "warn"]
+
+[features]
+default = []
+git = ["dep:soro-git", "soro-git/push"]
+forge = ["dep:soro-forge", "soro-forge/github"]
+daemon = ["dep:soro-daemon", "soro-daemon/full"]
+tasks = []
+forkctl = []
+full = ["git", "forge", "daemon", "tasks", "forkctl"]
+
+[dependencies]
+soro-core.workspace = true
+soro-daemon = { workspace = true, optional = true }
+soro-forge = { workspace = true, optional = true }
+soro-git = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[lints]
+workspace = true

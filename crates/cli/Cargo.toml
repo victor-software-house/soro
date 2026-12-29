@@ -1,0 +1,41 @@
+[package]
+name = "soro"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Sync Git workspaces, mirrors, and tasks from one file"
+keywords = ["git", "mirror", "workspace", "catalog", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+autotests = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cap-lints", "warn"]
+
+[[bin]]
+name = "soro"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ctl-core = { workspace = true, features = [
+  "app",
+  "completion",
+  "describe",
+  "diagnostics",
+  "skill",
+  "usage",
+] }
+serde.workspace = true
+soro-sdk = { workspace = true, features = ["full"] }
+thiserror.workspace = true
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc.workspace = true
+
+[lints]
+workspace = true
