@@ -43,7 +43,7 @@ pub use crate::forkctl::{ForkLagReport, check_fork_lag, parse_forkctl_status_jso
 #[cfg(all(feature = "daemon", feature = "tasks"))]
 pub use crate::ops::serve_daemon;
 #[cfg(all(feature = "git", feature = "tasks"))]
-pub use crate::ops::{probe_live_branch_tips, sync_catalog};
+pub use crate::ops::{LiveBranchProbeReport, probe_live_branch_tips, sync_catalog};
 pub use crate::{
     error::SdkError,
     findings::{

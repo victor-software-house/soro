@@ -103,6 +103,8 @@ pub struct ChildOutput {
     pub stdout: String,
     /// Captured UTF-8 stderr (truncated to `max_output_bytes`).
     pub stderr: String,
+    /// True when stdout or stderr exceeded `max_output_bytes` and was capped.
+    pub truncated: bool,
 }
 
 /// Runs one child in its own process group and reaps it before returning.
@@ -188,11 +190,11 @@ pub async fn run_child(spec: &ChildSpec<'_>) -> Result<ChildOutput, SdkError> {
     };
     pg_guard.disarm();
 
-    status_res.0.map_err(|source| SdkError::Io {
+    let stdout_truncated = status_res.0.map_err(|source| SdkError::Io {
         path: spec.cwd.to_path_buf(),
         source,
     })?;
-    status_res.1.map_err(|source| SdkError::Io {
+    let stderr_truncated = status_res.1.map_err(|source| SdkError::Io {
         path: spec.cwd.to_path_buf(),
         source,
     })?;
@@ -215,17 +217,19 @@ pub async fn run_child(spec: &ChildSpec<'_>) -> Result<ChildOutput, SdkError> {
         exit_code: status.code(),
         stdout,
         stderr,
+        truncated: stdout_truncated || stderr_truncated,
     })
 }
 
-async fn read_bounded_into<R>(pipe: Option<R>, cap: usize, out: &mut Vec<u8>) -> io::Result<()>
+async fn read_bounded_into<R>(pipe: Option<R>, cap: usize, out: &mut Vec<u8>) -> io::Result<bool>
 where
     R: AsyncRead + Unpin,
 {
     let Some(mut reader) = pipe else {
-        return Ok(());
+        return Ok(false);
     };
     let mut chunk = vec![0_u8; 4096];
+    let mut truncated = false;
     loop {
         let n = reader.read(&mut chunk).await?;
         if n == 0 {
@@ -237,9 +241,14 @@ where
             if let Some(slice) = chunk.get(..take) {
                 out.extend_from_slice(slice);
             }
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
         }
     }
-    Ok(())
+    Ok(truncated)
 }
 
 async fn terminate_process_group(child: &mut Child, pgid: Option<u32>) {

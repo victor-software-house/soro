@@ -370,6 +370,7 @@ async fn run_in_dir_capturing(
                 | SdkError::TargetNotFound { name: _ }
                 | SdkError::RepoNotFound { key: _ }
                 | SdkError::ForkctlParse { reason: _ }
+                | SdkError::SyncPartialFailure { failures: _ }
                 | SdkError::Io { path: _, source: _ } => err.to_string(),
                 #[cfg(feature = "git")]
                 SdkError::Git(inner) => inner.to_string(),

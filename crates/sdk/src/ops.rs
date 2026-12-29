@@ -6,14 +6,14 @@ mod sync;
 
 #[cfg(feature = "tasks")]
 use std::path::PathBuf;
-#[cfg(all(feature = "git", feature = "tasks"))]
-use std::sync::Arc;
 use std::{
     collections::BTreeMap,
     fs,
     io::{Error as IoError, ErrorKind},
     path::Path,
 };
+#[cfg(all(feature = "git", feature = "tasks"))]
+use std::{collections::BTreeSet, sync::Arc};
 
 use bok::{Builder, EnumStr};
 use serde::Serialize;
@@ -32,12 +32,12 @@ use tokio::runtime::Builder as RuntimeBuilder;
 #[cfg(all(feature = "daemon", feature = "tasks"))]
 use tokio::signal;
 #[cfg(all(feature = "git", feature = "tasks"))]
-use tokio::task::JoinSet;
+use tokio::task::{Id as TaskId, JoinSet};
 
 #[cfg(all(feature = "git", feature = "tasks"))]
-pub use self::sync::probe_live_branch_tips;
-#[cfg(all(feature = "git", feature = "tasks"))]
 use self::sync::sync_single_repo;
+#[cfg(all(feature = "git", feature = "tasks"))]
+pub use self::sync::{LiveBranchProbeReport, probe_live_branch_tips};
 use crate::{
     error::SdkError,
     findings::canonical_upstream,
@@ -405,6 +405,15 @@ pub fn lock_catalog(
     refs_mode: Option<LockRefsMode>,
     write_mode: LockWriteMode,
 ) -> Result<LockSummary, SdkError> {
+    lock_catalog_with_skip(catalog, refs_mode, write_mode, &[])
+}
+
+fn lock_catalog_with_skip(
+    catalog: &ResolvedCatalog,
+    refs_mode: Option<LockRefsMode>,
+    write_mode: LockWriteMode,
+    skip_head_keys: &[&str],
+) -> Result<LockSummary, SdkError> {
     let mode = refs_mode.unwrap_or(catalog.manifest.catalog.lock_refs);
     let path = lockfile_path(&catalog.root_dir);
     let existing = read_lockfile(&path)?;
@@ -417,9 +426,13 @@ pub fn lock_catalog(
             .filter(|entry| {
                 canonical_upstream(&entry.upstream) == canonical_upstream(&repo.entry.upstream)
             });
-        let abs = catalog.root_dir.join(&repo.rel_path);
-        let (_, local_head) = inspect_git_checkout(repo.checkout, &abs)?;
-        let checkout_rev = local_head.or_else(|| prev.and_then(|p| p.checkout_rev.clone()));
+        let checkout_rev = if skip_head_keys.contains(&repo.key.as_str()) {
+            prev.and_then(|p| p.checkout_rev.clone())
+        } else {
+            let abs = catalog.root_dir.join(&repo.rel_path);
+            let (_, local_head) = inspect_git_checkout(repo.checkout, &abs)?;
+            local_head.or_else(|| prev.and_then(|p| p.checkout_rev.clone()))
+        };
         let tags = match prev {
             None => default_locked_tags(mode),
             Some(entry) => coerce_locked_tags(&entry.tags, mode, &path)?,
@@ -560,19 +573,16 @@ pub async fn sync_catalog(
     }
 
     let mut ordered_rows: BTreeMap<usize, RepoSyncRow> = BTreeMap::new();
-    let mut has_selected_submodules = false;
     let scheduler = Arc::new(WorkScheduler::from_config(
         catalog.manifest.catalog.concurrency,
     ));
     let mut join_set = JoinSet::new();
+    let mut task_meta: BTreeMap<TaskId, (usize, String)> = BTreeMap::new();
 
     for (idx, repo) in selected.iter().enumerate() {
         if !repo.entry.sync {
             ordered_rows.insert(idx, static_sync_row(repo, "skipped"));
             continue;
-        }
-        if repo.checkout == CheckoutMode::Submodule {
-            has_selected_submodules = true;
         }
         if request.dry_run {
             ordered_rows.insert(idx, static_sync_row(repo, "would-sync"));
@@ -581,63 +591,93 @@ pub async fn sync_catalog(
 
         let catalog_owned = catalog.clone();
         let repo_owned = (*repo).clone();
+        let repo_key = repo.key.clone();
         let sched = Arc::clone(&scheduler);
         let run_hooks_flag = request.run_hooks;
         let dry_run = request.dry_run;
         let locked = request.locked;
-        join_set.spawn(async move {
+        let handle = join_set.spawn(async move {
             let single_req = SyncRequest {
                 filter: RepoFilter::default(),
                 dry_run,
                 locked,
                 run_hooks: run_hooks_flag,
             };
-            let row = sync_single_repo(&catalog_owned, &repo_owned, &sched, &single_req).await?;
-            Ok::<(usize, RepoSyncRow), SdkError>((idx, row))
+            let res = sync_single_repo(&catalog_owned, &repo_owned, &sched, &single_req).await;
+            (idx, repo_key, res)
         });
+        task_meta.insert(handle.id(), (idx, repo.key.clone()));
     }
 
-    let mut first_error: Option<SdkError> = None;
+    let mut failed_by_idx: BTreeMap<usize, (String, String)> = BTreeMap::new();
     while let Some(joined) = join_set.join_next().await {
-        let task_result = joined
-            .map_err(|err| SdkError::ChildFailed {
-                argv: vec!["sync".to_owned()],
-                status: "sync task join error".to_owned(),
-                stderr: err.to_string(),
-            })
-            .and_then(|res| res);
-        match task_result {
-            Ok((idx, row)) => {
+        match joined {
+            Ok((idx, _key, Ok(row))) => {
                 ordered_rows.insert(idx, row);
             }
-            Err(err) => {
-                if first_error.is_none() {
-                    first_error = Some(err);
-                }
+            Ok((idx, key, Err(err))) => {
+                failed_by_idx.insert(idx, (key, err.to_string()));
+            }
+            Err(join_err) => {
+                let (idx, key) = task_meta
+                    .get(&join_err.id())
+                    .cloned()
+                    .unwrap_or_else(|| (usize::MAX, "unknown".to_owned()));
+                failed_by_idx.insert(idx, (key, format!("sync task join error: {join_err}")));
             }
         }
     }
-    if let Some(err) = first_error {
-        return Err(err);
-    }
+
+    finalize_sync_state(catalog, request, ordered_rows, failed_by_idx)
+}
+
+#[cfg(all(feature = "git", feature = "tasks"))]
+fn finalize_sync_state(
+    catalog: &ResolvedCatalog,
+    request: &SyncRequest<'_>,
+    ordered_rows: BTreeMap<usize, RepoSyncRow>,
+    failed_by_idx: BTreeMap<usize, (String, String)>,
+) -> Result<SyncSummary, SdkError> {
+    let has_selected_submodules = ordered_rows
+        .values()
+        .any(|row| row.checkout == CheckoutMode::Submodule);
+    let failed_keys: BTreeSet<String> = failed_by_idx.values().map(|(k, _)| k.clone()).collect();
+    let skip_refs: Vec<&str> = failed_keys.iter().map(String::as_str).collect();
+    let mut failures: Vec<String> = failed_by_idx
+        .into_values()
+        .map(|(key, msg)| format!("{key}: {msg}"))
+        .collect();
 
     let submodule_entries = expected_submodule_entries(catalog);
-    let gitmodules_updated = !request.dry_run
-        && has_selected_submodules
-        && !submodule_entries.is_empty()
-        && sync_gitmodules_file(&catalog.root_dir.join(".gitmodules"), &submodule_entries)?;
+    let gitmodules_res =
+        if !request.dry_run && has_selected_submodules && !submodule_entries.is_empty() {
+            sync_gitmodules_file(&catalog.root_dir.join(".gitmodules"), &submodule_entries)
+                .map_err(SdkError::from)
+        } else {
+            Ok(false)
+        };
+    let lock_res = if !request.dry_run && !request.locked {
+        lock_catalog_with_skip(catalog, None, LockWriteMode::Write, &skip_refs).map(|s| s.wrote)
+    } else {
+        Ok(false)
+    };
 
-    let lock_updated = !request.dry_run
-        && !request.locked
-        && lock_catalog(catalog, None, LockWriteMode::Write)?.wrote;
-
-    Ok(SyncSummary {
-        root_dir: catalog.root_dir.display().to_string(),
-        dry_run: request.dry_run,
-        gitmodules_updated,
-        lock_updated,
-        repos: ordered_rows.into_values().collect(),
-    })
+    if failures.is_empty() {
+        return Ok(SyncSummary {
+            root_dir: catalog.root_dir.display().to_string(),
+            dry_run: request.dry_run,
+            gitmodules_updated: gitmodules_res?,
+            lock_updated: lock_res?,
+            repos: ordered_rows.into_values().collect(),
+        });
+    }
+    if let Err(err) = gitmodules_res {
+        failures.push(format!(".gitmodules: {err}"));
+    }
+    if let Err(err) = lock_res {
+        failures.push(format!("catalog.lock: {err}"));
+    }
+    Err(SdkError::SyncPartialFailure { failures })
 }
 
 /// Runs the `soro` Unix socket daemon until interrupted (`Ctrl+C`) or stopped

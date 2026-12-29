@@ -328,6 +328,18 @@ fn format_finding(finding: &CatalogFinding) -> String {
         CatalogFinding::UpstreamDeleted { repo_key, url } => {
             format!("repo `{repo_key}` upstream is marked deleted ({url})")
         }
+        CatalogFinding::UpstreamProbeFailed {
+            repo_key,
+            reason,
+            used_cached_tips: true,
+        } => format!(
+            "repo `{repo_key}` live upstream probe failed ({reason}); compared cached remote tips"
+        ),
+        CatalogFinding::UpstreamProbeFailed {
+            repo_key,
+            reason,
+            used_cached_tips: false,
+        } => format!("repo `{repo_key}` live upstream probe failed ({reason})"),
         CatalogFinding::ForkLagging {
             repo_key,
             fork_repo,

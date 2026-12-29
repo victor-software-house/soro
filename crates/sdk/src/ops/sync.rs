@@ -11,16 +11,27 @@ use std::{
 
 use soro_core::{CatalogLock, CheckoutMode, ResolvedCatalog, ResolvedRepo};
 use soro_git::{CheckoutOutcome, CheckoutSpec, gix, prepare_checkout};
-use tokio::task::JoinSet;
+use tokio::task::{Id as TaskId, JoinSet};
 
 use crate::{
     error::SdkError,
-    findings::{canonical_upstream, pin_as_branch},
+    findings::{CatalogFinding, canonical_upstream, pin_as_branch},
     ops::{RepoSyncRow, SyncRequest},
     process::{ChildSpec, EnvPolicy, run_child},
     scheduler::WorkScheduler,
     tasks::{HookPhase, run_hooks},
 };
+
+const LS_REMOTE_PATTERN_CHUNK: usize = 100;
+
+/// Result of probing live upstream branch tips for a catalog check.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveBranchProbeReport {
+    /// Live or cached branch tips keyed by repo key then branch name.
+    pub live_branches: BTreeMap<String, BTreeMap<String, String>>,
+    /// Findings raised for probe errors, truncation, or cached fallbacks.
+    pub findings: Vec<CatalogFinding>,
+}
 
 pub(super) async fn sync_single_repo(
     catalog: &ResolvedCatalog,
@@ -369,27 +380,28 @@ fn upstream_host(upstream: &str) -> &str {
 
 /// Fetches live branch tips in parallel for each locked repo.
 ///
-/// Falls back to local `refs/remotes/origin/*` tips if a remote call fails.
+/// Reports probe errors as findings and falls back to local tips if present.
 pub async fn probe_live_branch_tips(
     catalog: &ResolvedCatalog,
     locked: &CatalogLock,
     selected_keys: &BTreeSet<String>,
-) -> BTreeMap<String, BTreeMap<String, String>> {
+) -> LiveBranchProbeReport {
     let scheduler = Arc::new(WorkScheduler::from_config(
         catalog.manifest.catalog.concurrency,
     ));
     let mut join_set = JoinSet::new();
+    let mut task_keys: BTreeMap<TaskId, String> = BTreeMap::new();
     let http_timeout = catalog.manifest.catalog.timeouts.http;
 
     for key in selected_keys {
         let Some(repo_entry) = catalog.repos.get(key) else {
             continue;
         };
-        let has_locked_branches = locked
+        let branch_names: Vec<String> = locked
             .repos
             .get(key)
-            .is_some_and(|entry| !entry.branches.is_empty());
-        if !has_locked_branches {
+            .map_or_default(|entry| entry.branches.keys().cloned().collect());
+        if branch_names.is_empty() {
             continue;
         }
         let key_owned = key.clone();
@@ -397,67 +409,98 @@ pub async fn probe_live_branch_tips(
         let root_dir = catalog.root_dir.clone();
         let checkout_dir = catalog.root_dir.join(&repo_entry.rel_path);
         let sched = Arc::clone(&scheduler);
-        join_set.spawn(async move {
-            let tips =
-                probe_single_repo_tips(&upstream, &root_dir, &checkout_dir, http_timeout, &sched)
+        let handle = join_set.spawn(async move {
+            let outcome =
+                probe_single_repo_tips(&upstream, &branch_names, &root_dir, http_timeout, &sched)
                     .await;
-            (key_owned, tips)
+            (key_owned, checkout_dir, outcome)
         });
+        task_keys.insert(handle.id(), key.clone());
     }
 
-    let mut live = BTreeMap::new();
+    let mut report = LiveBranchProbeReport::default();
     while let Some(joined) = join_set.join_next().await {
-        if let Ok((key, Some(branches))) = joined {
-            live.insert(key, branches);
+        match joined {
+            Ok((key, _checkout_dir, Ok(branches))) => {
+                report.live_branches.insert(key, branches);
+            }
+            Ok((key, checkout_dir, Err(reason))) => {
+                let cached = read_local_remote_branch_tips(&checkout_dir);
+                let used_cached_tips = cached.is_some();
+                if let Some(tips) = cached {
+                    report.live_branches.insert(key.clone(), tips);
+                }
+                report.findings.push(CatalogFinding::UpstreamProbeFailed {
+                    repo_key: key,
+                    reason,
+                    used_cached_tips,
+                });
+            }
+            Err(join_err) => {
+                let repo_key = task_keys
+                    .get(&join_err.id())
+                    .cloned()
+                    .unwrap_or_else(|| "unknown".to_owned());
+                report.findings.push(CatalogFinding::UpstreamProbeFailed {
+                    repo_key,
+                    reason: format!("probe task failed: {join_err}"),
+                    used_cached_tips: false,
+                });
+            }
         }
     }
-    live
+    report
 }
 
 async fn probe_single_repo_tips(
     upstream: &str,
+    branch_names: &[String],
     root_dir: &Path,
-    checkout_dir: &Path,
     timeout: u64,
     scheduler: &WorkScheduler,
-) -> Option<BTreeMap<String, String>> {
+) -> Result<BTreeMap<String, String>, String> {
     let host = upstream_host(upstream);
     let empty_env = BTreeMap::new();
-    let args = vec![
-        "ls-remote".to_owned(),
-        "--heads".to_owned(),
-        "--".to_owned(),
-        upstream.to_owned(),
-    ];
-    if let Ok(out) = scheduler
-        .run_network(
-            host,
-            run_child(
-                &ChildSpec::builder()
-                    .program("git")
-                    .args(&args)
-                    .cwd(root_dir)
-                    .env(&empty_env)
-                    .env_policy(EnvPolicy::InheritOverlay)
-                    .timeout_secs(timeout)
-                    .build(),
-            ),
-        )
-        .await
-    {
-        let mut branches = BTreeMap::new();
+    let requested: BTreeSet<&str> = branch_names.iter().map(String::as_str).collect();
+    let mut branches = BTreeMap::new();
+
+    for chunk in branch_names.chunks(LS_REMOTE_PATTERN_CHUNK) {
+        let mut args = vec![
+            "ls-remote".to_owned(),
+            "--heads".to_owned(),
+            "--".to_owned(),
+            upstream.to_owned(),
+        ];
+        args.extend(chunk.iter().map(|branch| format!("refs/heads/{branch}")));
+        let out = scheduler
+            .run_network(
+                host,
+                run_child(
+                    &ChildSpec::builder()
+                        .program("git")
+                        .args(&args)
+                        .cwd(root_dir)
+                        .env(&empty_env)
+                        .env_policy(EnvPolicy::InheritOverlay)
+                        .timeout_secs(timeout)
+                        .build(),
+                ),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        if out.truncated {
+            return Err("git ls-remote output exceeded byte cap".to_owned());
+        }
         for line in out.stdout.lines() {
             if let Some((oid, ref_name)) = line.split_once('\t')
                 && let Some(branch) = ref_name.strip_prefix("refs/heads/")
+                && requested.contains(branch)
             {
                 branches.insert(branch.to_owned(), oid.trim().to_owned());
             }
         }
-        if !branches.is_empty() {
-            return Some(branches);
-        }
     }
-    read_local_remote_branch_tips(checkout_dir)
+    Ok(branches)
 }
 
 fn read_local_remote_branch_tips(checkout_dir: &Path) -> Option<BTreeMap<String, String>> {

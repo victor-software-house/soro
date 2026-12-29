@@ -213,9 +213,14 @@ fn run_check(catalog: &ResolvedCatalog, args: &CheckArgs) -> Result<CheckReport>
     let mut findings = check_workspace_integrity(catalog, lock.as_ref())
         .map_err(|err| CliDiagnostic::from(err).into_anyhow())?;
     if let Some(locked) = lock.as_ref() {
-        let live_branches = block_on(probe_live_branch_tips(catalog, locked, &selected_keys))
+        let probe = block_on(probe_live_branch_tips(catalog, locked, &selected_keys))
             .map_err(|err| CliDiagnostic::from(err).into_anyhow())?;
-        findings.extend(check_pre_push_freshness(catalog, locked, &live_branches));
+        findings.extend(probe.findings);
+        findings.extend(check_pre_push_freshness(
+            catalog,
+            locked,
+            &probe.live_branches,
+        ));
     }
     if args.forks {
         let mut filtered = catalog.clone();
@@ -269,6 +274,11 @@ fn finding_matches_keys(finding: &CatalogFinding, selected: &BTreeSet<String>) -
             upstream_oid: _,
         }
         | CatalogFinding::UpstreamDeleted { repo_key, url: _ }
+        | CatalogFinding::UpstreamProbeFailed {
+            repo_key,
+            reason: _,
+            used_cached_tips: _,
+        }
         | CatalogFinding::ForkLagging {
             repo_key,
             fork_repo: _,

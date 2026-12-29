@@ -175,6 +175,15 @@ pub enum CatalogFinding {
         /// Last known upstream URL.
         url: String,
     },
+    /// Live upstream branch probe failed.
+    UpstreamProbeFailed {
+        /// Repo key whose probe failed.
+        repo_key: String,
+        /// Short probe failure reason.
+        reason: String,
+        /// True when local cached remote tips were used as a fallback.
+        used_cached_tips: bool,
+    },
     /// Linked `forkctl` fork is behind its mirror base.
     ForkLagging {
         /// Repo key owning the fork link.
@@ -204,6 +213,11 @@ impl CatalogFinding {
                 branch: _,
                 mirror_oid: _,
                 upstream_oid: _,
+            }
+            | Self::UpstreamProbeFailed {
+                repo_key: _,
+                reason: _,
+                used_cached_tips: false,
             } => FindingSeverity::Error,
             Self::LockRepoExtra { repo_key: _ }
             | Self::MissingCheckout {
@@ -221,6 +235,11 @@ impl CatalogFinding {
             | Self::UpstreamDeleted {
                 repo_key: _,
                 url: _,
+            }
+            | Self::UpstreamProbeFailed {
+                repo_key: _,
+                reason: _,
+                used_cached_tips: true,
             }
             | Self::ForkLagging {
                 repo_key: _,
@@ -299,16 +318,25 @@ pub fn check_pre_push_freshness(
         let Some(live) = live_branches.get(key) else {
             continue;
         };
-        for (branch, upstream_oid) in live {
-            if let Some(mirror_oid) = locked.branches.get(branch)
-                && mirror_oid != upstream_oid
-            {
-                findings.push(CatalogFinding::MirrorBehind {
-                    repo_key: key.clone(),
-                    branch: branch.clone(),
-                    mirror_oid: mirror_oid.clone(),
-                    upstream_oid: upstream_oid.clone(),
-                });
+        for (branch, mirror_oid) in &locked.branches {
+            match live.get(branch) {
+                Some(upstream_oid) if upstream_oid != mirror_oid => {
+                    findings.push(CatalogFinding::MirrorBehind {
+                        repo_key: key.clone(),
+                        branch: branch.clone(),
+                        mirror_oid: mirror_oid.clone(),
+                        upstream_oid: upstream_oid.clone(),
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    findings.push(CatalogFinding::MirrorBehind {
+                        repo_key: key.clone(),
+                        branch: branch.clone(),
+                        mirror_oid: mirror_oid.clone(),
+                        upstream_oid: "<deleted>".to_owned(),
+                    });
+                }
             }
         }
     }
