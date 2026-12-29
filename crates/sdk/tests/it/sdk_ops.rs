@@ -1,0 +1,366 @@
+//! Tests for lockfile I/O, findings, scheduler, child launcher, tasks, and
+//! `forkctl` lag checks.
+
+use std::{collections::BTreeMap, iter::repeat_n};
+
+use ctl_fixture::{fixtures, suite};
+use insta::assert_yaml_snapshot;
+use rstest::rstest;
+use soro_core::{
+    CatalogLock, LOCK_SCHEMA_VERSION, LockedReleases, LockedRepo, LockedTags, RepoLockStatus,
+    load_catalog,
+};
+use soro_sdk::{
+    CatalogFinding, FindingSeverity, check_catalog_lock_drift, check_pre_push_freshness,
+    check_workspace_integrity, lockfile_path, read_lockfile, write_lockfile_atomic,
+};
+
+fn sha(ch: char) -> String {
+    repeat_n(ch, 40).collect()
+}
+
+fn sample_drift_lock() -> CatalogLock {
+    CatalogLock {
+        schema: LOCK_SCHEMA_VERSION,
+        repos: BTreeMap::from([
+            (
+                "alpha".to_owned(),
+                LockedRepo {
+                    repo_id: Some(1),
+                    upstream: "https://github.com/acme/alpha-old.git".to_owned(),
+                    default_branch: Some("main".to_owned()),
+                    checkout_rev: Some(sha('a')),
+                    branches: BTreeMap::from([("main".to_owned(), sha('a'))]),
+                    tags: LockedTags::default(),
+                    releases: LockedReleases::default(),
+                    provisioned: None,
+                    status: RepoLockStatus::Active,
+                },
+            ),
+            (
+                "beta".to_owned(),
+                LockedRepo {
+                    repo_id: Some(2),
+                    upstream: "https://github.com/acme/beta.git".to_owned(),
+                    default_branch: Some("main".to_owned()),
+                    checkout_rev: None,
+                    branches: BTreeMap::new(),
+                    tags: LockedTags::default(),
+                    releases: LockedReleases::default(),
+                    provisioned: None,
+                    status: RepoLockStatus::UpstreamDeleted,
+                },
+            ),
+            (
+                "stale".to_owned(),
+                LockedRepo {
+                    repo_id: Some(9),
+                    upstream: "https://github.com/acme/stale.git".to_owned(),
+                    default_branch: None,
+                    checkout_rev: None,
+                    branches: BTreeMap::new(),
+                    tags: LockedTags::default(),
+                    releases: LockedReleases::default(),
+                    provisioned: None,
+                    status: RepoLockStatus::Active,
+                },
+            ),
+        ]),
+    }
+}
+
+#[rstest]
+fn atomic_lockfile_skips_redundant_writes_and_checks_drift() {
+    let suite = suite!();
+    let root = suite.scenario("lock_drift").seed(fixtures!("workspace"));
+    let catalog = load_catalog(&root.path().join("catalog.yaml")).expect("catalog loads");
+    let lock_path = lockfile_path(&catalog.root_dir);
+
+    assert!(
+        read_lockfile(&lock_path)
+            .expect("missing lock ok")
+            .is_none(),
+        "missing lock returns None"
+    );
+
+    let initial_findings = check_workspace_integrity(&catalog, None).expect("checks run");
+    assert!(
+        initial_findings
+            .iter()
+            .any(|item| matches!(item, CatalogFinding::MissingLockfile { path: _ })),
+        "missing lockfile finding emitted"
+    );
+
+    let lock = sample_drift_lock();
+
+    assert!(
+        write_lockfile_atomic(&lock_path, &lock).expect("writes lock"),
+        "first write writes file"
+    );
+    assert!(
+        !write_lockfile_atomic(&lock_path, &lock).expect("no-op write"),
+        "second identical write skips disk write"
+    );
+    let reloaded = read_lockfile(&lock_path)
+        .expect("reloads lock")
+        .expect("lock present");
+    assert_eq!(reloaded, lock, "lock round-trips cleanly");
+
+    let mut findings = check_catalog_lock_drift(&catalog, &reloaded);
+    let live = BTreeMap::from([(
+        "alpha".to_owned(),
+        BTreeMap::from([("main".to_owned(), sha('b'))]),
+    )]);
+    findings.extend(check_pre_push_freshness(&catalog, &reloaded, &live));
+    assert_yaml_snapshot!("catalog_findings", findings);
+
+    assert_eq!(
+        findings.first().map(CatalogFinding::severity),
+        Some(FindingSeverity::Error),
+        "upstream drift is an error finding"
+    );
+}
+
+#[cfg(feature = "tasks")]
+mod task_tests {
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use ctl_fixture::{fixtures, suite};
+    use soro_core::{ConcurrencyConfig, load_catalog};
+    use soro_sdk::{
+        ChildSpec, EnvPolicy, HookPhase, RepoFilter, RunOptions, WorkScheduler, exec_command,
+        run_child, run_hooks, run_task, select_repos,
+    };
+    use tokio::{task::JoinSet, time};
+
+    use crate::common::{create_dir, temp_workspace};
+
+    #[tokio::test]
+    async fn scheduler_caps_network_per_host_and_local_concurrency() {
+        let cfg = ConcurrencyConfig::default()
+            .with_network(4)
+            .with_per_host(2)
+            .with_local(2);
+        let sched = Arc::new(WorkScheduler::from_config_with_cores(cfg, 4));
+        assert_eq!(sched.limits().network, 4, "network limit");
+        assert_eq!(sched.limits().per_host, 2, "per-host limit");
+        assert_eq!(sched.limits().local, 2, "local limit");
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut set = JoinSet::new();
+
+        for _ in 0..8 {
+            let s = Arc::clone(&sched);
+            let cur = Arc::clone(&active);
+            let max = Arc::clone(&peak);
+            set.spawn(async move {
+                s.run_network("github.com", async {
+                    let now = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = max.fetch_max(now, Ordering::SeqCst);
+                    time::sleep(Duration::from_millis(15)).await;
+                    let _ = cur.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await;
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.expect("worker finished");
+        }
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "per-host cap held concurrent workers <= 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn child_launcher_isolates_env_captures_stderr_and_enforces_timeout() {
+        let dir = temp_workspace();
+        let env = BTreeMap::from([("SORO_TEST_VAR".to_owned(), "isolated-ok".to_owned())]);
+        let args = vec![
+            "-c".to_owned(),
+            r#"printf '%s' "$SORO_TEST_VAR""#.to_owned(),
+        ];
+
+        let out = run_child(
+            &ChildSpec::builder()
+                .program("sh")
+                .args(&args)
+                .cwd(dir.path())
+                .env(&env)
+                .env_policy(EnvPolicy::ClearOnly)
+                .timeout_secs(5)
+                .build(),
+        )
+        .await
+        .expect("child runs");
+        assert_eq!(out.stdout, "isolated-ok", "passed explicit env");
+
+        let fail_args = vec!["-c".to_owned(), "echo boom >&2; exit 7".to_owned()];
+        let fail_err = run_child(
+            &ChildSpec::builder()
+                .program("sh")
+                .args(&fail_args)
+                .cwd(dir.path())
+                .env(&env)
+                .build(),
+        )
+        .await
+        .expect_err("non-zero child fails");
+        assert_eq!(
+            fail_err.code(),
+            "soro.sdk.child_failed",
+            "child failed code"
+        );
+        assert!(
+            fail_err.to_string().contains("boom"),
+            "error includes stderr"
+        );
+
+        let sleep_args = vec!["-c".to_owned(), "sleep 10".to_owned()];
+        let timeout_err = run_child(
+            &ChildSpec::builder()
+                .program("sh")
+                .args(&sleep_args)
+                .cwd(dir.path())
+                .env(&env)
+                .timeout_secs(1)
+                .build(),
+        )
+        .await
+        .expect_err("slow child times out");
+        assert_eq!(
+            timeout_err.code(),
+            "soro.sdk.child_timeout",
+            "child timeout code"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_fanout_exec_hooks_and_ignore_missing_work_hermetically() {
+        let suite = suite!();
+        let root = suite.scenario("tasks").seed(fixtures!("workspace"));
+        let catalog = load_catalog(&root.path().join("catalog.yaml")).expect("catalog loads");
+        create_dir(&catalog.root_dir.join("repos/alpha"));
+
+        let core_repos = select_repos(&catalog, &RepoFilter::builder().target("core").build())
+            .expect("target selects repos");
+        let keys: Vec<&str> = core_repos.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["alpha", "remote_only"],
+            "target filter excludes archived"
+        );
+
+        let reports = run_task(
+            &catalog,
+            "echo_key",
+            &RunOptions::builder()
+                .filter(RepoFilter::builder().target("core").build())
+                .build(),
+        )
+        .await
+        .expect("parallel task succeeds");
+        assert_eq!(reports.len(), 2, "ran across both core repos");
+        assert_eq!(reports[0].stdout, "alpha", "alpha received SORO_REPO_KEY");
+        assert_eq!(
+            reports[1].stdout, "remote_only",
+            "remote_only ran from catalog root"
+        );
+
+        let skipped = run_task(&catalog, "missing_ok", &RunOptions::default())
+            .await
+            .expect("ignore_missing skips absent beta");
+        assert!(
+            skipped
+                .iter()
+                .any(|item| item.repo_key == "beta" && item.skipped_missing),
+            "beta marked skipped_missing"
+        );
+
+        let exec_out = exec_command(
+            &catalog,
+            &[
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "printf exec-ok".to_owned(),
+            ],
+            &RunOptions::builder()
+                .filter(
+                    RepoFilter::builder()
+                        .only_repos(&["alpha".to_owned()])
+                        .build(),
+                )
+                .build(),
+        )
+        .await
+        .expect("exec succeeds");
+        assert_eq!(exec_out[0].stdout, "exec-ok", "exec ran in alpha");
+
+        let hooks = run_hooks(&catalog, HookPhase::PostSync, &catalog.repos["alpha"])
+            .await
+            .expect("post_sync hook succeeds");
+        assert_eq!(hooks[0].stdout, "synced:alpha", "hook received repo key");
+
+        let bad_task = run_task(&catalog, "missing", &RunOptions::default())
+            .await
+            .expect_err("unknown task errors");
+        assert_eq!(
+            bad_task.code(),
+            "soro.sdk.task_not_found",
+            "task not found code"
+        );
+    }
+}
+
+#[cfg(feature = "forkctl")]
+mod forkctl_tests {
+    use std::fs::{self, Permissions};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use ctl_fixture::{fixtures, suite};
+    use soro_core::load_catalog;
+    use soro_sdk::{CatalogFinding, check_fork_lag, parse_forkctl_status_json};
+
+    use crate::common::create_dir;
+
+    #[tokio::test]
+    async fn forkctl_integration_parses_json_and_emits_lag_finding() {
+        let suite = suite!();
+        let root = suite.scenario("forkctl").seed(fixtures!("workspace"));
+        let catalog = load_catalog(&root.path().join("catalog.yaml")).expect("catalog loads");
+        create_dir(&catalog.root_dir.join("repos/alpha"));
+
+        let fake_bin = root.path().join("fake-forkctl.sh");
+        #[cfg(unix)]
+        fs::set_permissions(&fake_bin, Permissions::from_mode(0o755))
+            .expect("marks stub executable");
+
+        let (reports, findings) = check_fork_lag(&catalog, fake_bin.to_str().expect("utf8 path"))
+            .await
+            .expect("forkctl lag check succeeds");
+        assert_eq!(reports.len(), 1, "one fork linked");
+        assert_eq!(reports[0].behind_commits, 3, "behind count parsed");
+        assert_eq!(
+            findings,
+            vec![CatalogFinding::ForkLagging {
+                repo_key: "alpha".to_owned(),
+                fork_repo: "acme-forks/alpha".to_owned(),
+                behind_commits: 3,
+            }],
+            "emits ForkLagging finding"
+        );
+
+        let bad = parse_forkctl_status_json("alpha", "acme-forks/alpha", "not-json")
+            .expect_err("bad json fails");
+        assert_eq!(bad.code(), "soro.sdk.forkctl_parse", "parse error code");
+    }
+}

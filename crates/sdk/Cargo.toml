@@ -19,16 +19,38 @@ default = []
 git = ["dep:soro-git", "soro-git/push"]
 forge = ["dep:soro-forge", "soro-forge/github"]
 daemon = ["dep:soro-daemon", "soro-daemon/full"]
-tasks = []
-forkctl = []
+tasks = ["dep:rustix", "dep:tokio"]
+forkctl = ["tasks", "dep:serde_json"]
 full = ["git", "forge", "daemon", "tasks", "forkctl"]
 
 [dependencies]
+bok = { workspace = true, features = ["builder", "enum-str", "std"] }
+rustix = { workspace = true, optional = true }
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
 soro-core.workspace = true
 soro-daemon = { workspace = true, optional = true }
 soro-forge = { workspace = true, optional = true }
 soro-git = { workspace = true, optional = true }
 thiserror.workspace = true
+tokio = { workspace = true, features = [
+  "io-util",
+  "process",
+  "rt",
+  "sync",
+  "time",
+], optional = true }
+
+[dev-dependencies]
+ctl-fixture.workspace = true
+insta = { workspace = true, features = ["yaml"] }
+rstest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
 
 [lints]
 workspace = true

@@ -51,7 +51,7 @@ deny_bans:
     - unixd
 -   crate: tokio
     reason: soro-core stays synchronous; tokio stays isolated to transport, daemon,
-        and test harnesses
+        and SDK task crates
     wrappers:
     - reqwest
     - hyper
@@ -67,6 +67,7 @@ deny_bans:
     - wiremock
     - soro-git
     - soro-forge
+    - soro-sdk
 deny_ignore: []
 deny_licenses:
 -   license: BSD-3-Clause

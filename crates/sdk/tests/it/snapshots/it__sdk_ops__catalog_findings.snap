@@ -1,0 +1,26 @@
+---
+source: crates/sdk/tests/it/sdk_ops.rs
+expression: findings
+---
+- finding: lock-upstream-drift
+  repo_key: alpha
+  manifest_url: "https://github.com/acme/alpha.git"
+  locked_url: "https://github.com/acme/alpha-old.git"
+- finding: mirror-unprovisioned
+  repo_key: alpha
+  mirror_repo: acme-mirrors/alpha
+- finding: upstream-deleted
+  repo_key: beta
+  url: "https://github.com/acme/beta.git"
+- finding: mirror-unprovisioned
+  repo_key: beta
+  mirror_repo: acme-mirrors/beta
+- finding: lock-repo-missing
+  repo_key: remote_only
+- finding: lock-repo-extra
+  repo_key: stale
+- finding: mirror-behind
+  repo_key: alpha
+  branch: main
+  mirror_oid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  upstream_oid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
