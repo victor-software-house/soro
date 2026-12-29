@@ -78,6 +78,7 @@ impl From<SdkError> for CliDiagnostic {
             | SdkError::ChildTimeout {
                 argv: _,
                 timeout_secs: _,
+                stderr: _,
             }
             | SdkError::ForkctlParse { reason: _ }
             | SdkError::Io { path: _, source: _ }
@@ -106,6 +107,7 @@ impl From<SdkError> for CliDiagnostic {
             | SdkError::ChildTimeout {
                 argv: _,
                 timeout_secs: _,
+                stderr: _,
             }
             | SdkError::ForkctlParse { reason: _ }
             | SdkError::Io { path: _, source: _ }

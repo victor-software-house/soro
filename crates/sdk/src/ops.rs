@@ -1,11 +1,16 @@
 //! High-level workspace operations (`init`, `status`, `lock`, `sync`, and
 //! runtime helpers) shared by SDK consumers and the `soro` CLI.
 
+#[cfg(all(feature = "git", feature = "tasks"))]
+mod sync;
+
+#[cfg(all(feature = "git", feature = "tasks"))]
+use std::path::PathBuf;
 use std::{
     collections::BTreeMap,
     fs,
     io::{Error as IoError, ErrorKind},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use bok::{Builder, EnumStr};
@@ -17,21 +22,25 @@ use soro_core::{
 #[cfg(all(feature = "daemon", feature = "tasks"))]
 use soro_daemon::BoundDaemon;
 #[cfg(all(feature = "git", feature = "tasks"))]
-use soro_git::{
-    CheckoutOutcome, CheckoutSpec, GitmodulesEntry, prepare_checkout, sync_gitmodules_file,
-};
+use soro_git::{GitmodulesEntry, sync_gitmodules_file};
 #[cfg(feature = "tasks")]
 use tokio::runtime::Builder as RuntimeBuilder;
 #[cfg(all(feature = "daemon", feature = "tasks"))]
 use tokio::signal;
 
 #[cfg(all(feature = "git", feature = "tasks"))]
-use crate::tasks::{HookPhase, run_hooks};
-#[cfg(feature = "tasks")]
-use crate::tasks::{RepoFilter, select_repos};
+use self::sync::sync_single_repo;
 use crate::{
     error::SdkError,
+    findings::canonical_upstream,
     lock_io::{lockfile_path, read_lockfile, write_lockfile_atomic},
+};
+#[cfg(all(feature = "git", feature = "tasks"))]
+use crate::{findings::pin_as_branch, scheduler::WorkScheduler};
+#[cfg(feature = "tasks")]
+use crate::{
+    findings::resolve_mirror_slug,
+    tasks::{RepoFilter, select_repos},
 };
 
 /// Output format for `soro init`.
@@ -250,12 +259,35 @@ pub fn init_catalog(request: &InitRequest<'_>) -> Result<InitSummary, SdkError> 
     })
 }
 
+fn quote_double_quoted_scalar(raw: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            c if u32::from(c) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn render_starter_catalog(format: CatalogInitFormat, repo_dir: &str) -> String {
+    let quoted = quote_double_quoted_scalar(repo_dir);
     match format {
         CatalogInitFormat::Yaml => [
             "schema: 1",
             "catalog:",
-            &format!("  dir: {repo_dir}"),
+            &format!("  dir: {quoted}"),
             "  checkout: clone",
             "  lock_refs: summary",
             "repos: {}",
@@ -266,7 +298,7 @@ fn render_starter_catalog(format: CatalogInitFormat, repo_dir: &str) -> String {
             "schema = 1",
             "",
             "[catalog]",
-            &format!(r#"dir = "{repo_dir}""#),
+            &format!("dir = {quoted}"),
             r#"checkout = "clone""#,
             r#"lock_refs = "summary""#,
             "",
@@ -278,7 +310,7 @@ fn render_starter_catalog(format: CatalogInitFormat, repo_dir: &str) -> String {
             "{",
             r#"  "schema": 1,"#,
             r#"  "catalog": {"#,
-            &format!(r#"    "dir": "{repo_dir}","#),
+            &format!(r#"    "dir": {quoted},"#),
             r#"    "checkout": "clone","#,
             r#"    "lock_refs": "summary""#,
             "  },",
@@ -314,11 +346,7 @@ pub fn inspect_status(
             || "unlocked".to_owned(),
             |entry| entry.status.as_str().to_owned(),
         );
-        let mirror_repo = repo
-            .mirror
-            .org
-            .as_deref()
-            .map(|org| format!("{org}/{}", repo.key));
+        let mirror_repo = resolve_mirror_slug(catalog, repo);
         rows.push(RepoStatusRow {
             repo_key: repo.key.clone(),
             rel_path: repo.rel_path.display().to_string(),
@@ -375,12 +403,23 @@ pub fn lock_catalog(
     let mut next_lock = CatalogLock::default();
 
     for repo in catalog.repos.values() {
-        let prev = existing.as_ref().and_then(|lock| lock.repos.get(&repo.key));
+        let prev = existing
+            .as_ref()
+            .and_then(|lock| lock.repos.get(&repo.key))
+            .filter(|entry| {
+                canonical_upstream(&entry.upstream) == canonical_upstream(&repo.entry.upstream)
+            });
         let abs = catalog.root_dir.join(&repo.rel_path);
         let (_, local_head) = inspect_git_checkout(repo.checkout, &abs)?;
         let checkout_rev = local_head.or_else(|| prev.and_then(|p| p.checkout_rev.clone()));
-        let tags = prev.map_or_else(|| default_locked_tags(mode), |p| p.tags.clone());
-        let releases = prev.map_or_else(|| default_locked_releases(mode), |p| p.releases.clone());
+        let tags = prev.map_or_else(
+            || default_locked_tags(mode),
+            |p| coerce_locked_tags(&p.tags, mode),
+        );
+        let releases = prev.map_or_else(
+            || default_locked_releases(mode),
+            |p| coerce_locked_releases(&p.releases, mode),
+        );
         next_lock.repos.insert(
             repo.key.clone(),
             LockedRepo {
@@ -421,10 +460,37 @@ fn default_locked_tags(mode: LockRefsMode) -> LockedTags {
     }
 }
 
+fn coerce_locked_tags(existing: &LockedTags, mode: LockRefsMode) -> LockedTags {
+    match (existing, mode) {
+        (LockedTags::Summary(summary), LockRefsMode::Summary) => {
+            LockedTags::Summary(summary.clone())
+        }
+        (LockedTags::Full(map), LockRefsMode::Full) => LockedTags::Full(map.clone()),
+        (LockedTags::Full(map), LockRefsMode::Summary) => LockedTags::summary_from(map),
+        (LockedTags::Summary(_), LockRefsMode::Full) => LockedTags::full_from(BTreeMap::new()),
+    }
+}
+
 fn default_locked_releases(mode: LockRefsMode) -> LockedReleases {
     match mode {
         LockRefsMode::Summary => LockedReleases::summary_from(&BTreeMap::new(), None),
         LockRefsMode::Full => LockedReleases::full_from(BTreeMap::new()),
+    }
+}
+
+fn coerce_locked_releases(existing: &LockedReleases, mode: LockRefsMode) -> LockedReleases {
+    match (existing, mode) {
+        (LockedReleases::Summary(summary), LockRefsMode::Summary) => {
+            LockedReleases::Summary(summary.clone())
+        }
+        (LockedReleases::Full(map), LockRefsMode::Full) => LockedReleases::Full(map.clone()),
+        (LockedReleases::Full(map), LockRefsMode::Summary) => {
+            let latest = map.keys().next_back().cloned();
+            LockedReleases::summary_from(map, latest)
+        }
+        (LockedReleases::Summary(_), LockRefsMode::Full) => {
+            LockedReleases::full_from(BTreeMap::new())
+        }
     }
 }
 
@@ -452,7 +518,8 @@ pub async fn sync_catalog(
     }
 
     let mut rows = Vec::with_capacity(selected.len());
-    let mut submodule_entries = BTreeMap::new();
+    let mut has_selected_submodules = false;
+    let scheduler = WorkScheduler::from_config(catalog.manifest.catalog.concurrency);
 
     for repo in &selected {
         if !repo.entry.sync {
@@ -466,17 +533,7 @@ pub async fn sync_catalog(
             continue;
         }
         if repo.checkout == CheckoutMode::Submodule {
-            let path = repo.rel_path.display().to_string();
-            submodule_entries.insert(
-                path.clone(),
-                GitmodulesEntry {
-                    name: repo.key.clone(),
-                    path,
-                    url: repo.entry.upstream.clone(),
-                    branch: (repo.entry.pin != "latest").then(|| repo.entry.pin.clone()),
-                    extra: BTreeMap::new(),
-                },
-            );
+            has_selected_submodules = true;
         }
         if request.dry_run {
             rows.push(RepoSyncRow {
@@ -489,37 +546,31 @@ pub async fn sync_catalog(
             continue;
         }
 
-        let target_dir = catalog.root_dir.join(&repo.rel_path);
-        let branch = (repo.entry.pin != "latest").then_some(repo.entry.pin.as_str());
-        let outcome = prepare_checkout(
-            &CheckoutSpec::builder()
-                .target_dir(&target_dir)
-                .remote_url(&repo.entry.upstream)
-                .mode(repo.checkout)
-                .maybe_branch(branch)
-                .build(),
-        )?;
-        let (action, phase) = match outcome {
-            CheckoutOutcome::Initialized { path: _, mode: _ } => {
-                ("initialized", Some(HookPhase::PostClone))
-            }
-            CheckoutOutcome::Ready { path: _, mode: _ } => ("updated", Some(HookPhase::PostSync)),
-            CheckoutOutcome::RemoteOnly => ("remote", None),
-        };
-        let hooks_run = match (request.run_hooks, phase) {
-            (true, Some(hook_phase)) => run_hooks(catalog, hook_phase, repo).await?.len(),
-            (false, _) | (true, None) => 0,
-        };
-        rows.push(RepoSyncRow {
-            repo_key: repo.key.clone(),
-            rel_path: repo.rel_path.display().to_string(),
-            checkout: repo.checkout,
-            action: action.to_owned(),
-            hooks_run,
-        });
+        let row = sync_single_repo(catalog, repo, &scheduler, request).await?;
+        rows.push(row);
+    }
+
+    let mut submodule_entries = BTreeMap::new();
+    for repo in catalog
+        .repos
+        .values()
+        .filter(|repo| repo.checkout == CheckoutMode::Submodule)
+    {
+        let path = repo.rel_path.display().to_string();
+        submodule_entries.insert(
+            path.clone(),
+            GitmodulesEntry {
+                name: repo.key.clone(),
+                path,
+                url: repo.entry.upstream.clone(),
+                branch: pin_as_branch(&repo.entry.pin).map(str::to_owned),
+                extra: BTreeMap::new(),
+            },
+        );
     }
 
     let gitmodules_updated = !request.dry_run
+        && has_selected_submodules
         && !submodule_entries.is_empty()
         && sync_gitmodules_file(&catalog.root_dir.join(".gitmodules"), &submodule_entries)?;
 

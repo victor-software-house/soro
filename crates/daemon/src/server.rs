@@ -2,7 +2,6 @@
 //! graceful drain.
 
 use std::{
-    future,
     os::unix::net::UnixListener,
     path::{Path, PathBuf},
     process,
@@ -12,6 +11,7 @@ use std::{
 
 use bok::Builder;
 use soro_core::DaemonConfig;
+use tokio::task::spawn_blocking;
 use unixd::{
     AsyncRpcHandler, AsyncRpcServer, InstanceLock, Lifecycle, Limits, LockError, PeerPolicy,
     Shutdown,
@@ -19,6 +19,7 @@ use unixd::{
         private::{PathError, ensure_private_dir, remove_if_present},
         socket::{SocketProbe, bind_private_socket, probe_socket},
     },
+    service::{ActivationError, DEFAULT_SOCKET_NAME, adopt_named_listeners},
 };
 
 use crate::{
@@ -28,6 +29,7 @@ use crate::{
         DaemonRequest, DaemonResponse, DaemonStatus, PrePushCheckResult, lifecycle_from_config,
         limits_from_config,
     },
+    service::soro_service,
 };
 
 const DEFAULT_FRESH_HORIZON: Duration = Duration::from_secs(300);
@@ -76,6 +78,7 @@ pub struct BoundDaemon {
     lock: InstanceLock,
     listener: UnixListener,
     socket_path: PathBuf,
+    owns_socket: bool,
     store: Arc<WarmStore>,
     config: DaemonServerConfig,
     shutdown: Arc<Shutdown>,
@@ -112,26 +115,7 @@ impl BoundDaemon {
             },
         })?;
 
-        let socket_path = config
-            .runtime_dir
-            .join(format!("soro-{}.sock", crate::protocol()));
-        match probe_socket(&socket_path).map_err(|err| map_path_error(err, &socket_path))? {
-            SocketProbe::Absent => {}
-            SocketProbe::Stale => {
-                remove_if_present(&socket_path).map_err(|source| DaemonError::Io {
-                    path: socket_path.clone(),
-                    source,
-                })?;
-            }
-            SocketProbe::Live => {
-                return Err(DaemonError::AlreadyRunning {
-                    lock_path: socket_path,
-                });
-            }
-        }
-
-        let listener =
-            bind_private_socket(&socket_path).map_err(|err| map_path_error(err, &socket_path))?;
+        let (listener, socket_path, owns_socket) = acquire_listener(&config)?;
         let store = Arc::new(WarmStore::open(
             &config.cache_dir,
             config.fresh_horizon,
@@ -142,6 +126,7 @@ impl BoundDaemon {
             lock,
             listener,
             socket_path,
+            owns_socket,
             store,
             config,
             shutdown: Arc::new(Shutdown::new()),
@@ -191,12 +176,15 @@ impl BoundDaemon {
                 path: self.socket_path.clone(),
                 source,
             });
-        let _ = remove_if_present(&self.socket_path);
+        if self.owns_socket {
+            let _ = remove_if_present(&self.socket_path);
+        }
         drop(self.lock);
         result
     }
 }
 
+#[derive(Clone)]
 struct DaemonHandler {
     store: Arc<WarmStore>,
     shutdown: Arc<Shutdown>,
@@ -233,7 +221,7 @@ impl DaemonHandler {
             } => {
                 let verdict = match self
                     .store
-                    .get(&repo_key)?
+                    .get_fresh(&repo_key)?
                     .and_then(|entry| entry.branches.get(&branch).cloned())
                 {
                     None => PrePushCheckResult::Unknown,
@@ -264,8 +252,64 @@ impl AsyncRpcHandler for DaemonHandler {
         &self,
         request: Self::Request,
     ) -> impl Future<Output = Result<Self::Response, Self::Error>> + Send {
-        future::ready(self.handle_sync(request))
+        let handler = self.clone();
+        async move {
+            spawn_blocking(move || handler.handle_sync(request))
+                .await
+                .map_err(|err| DaemonError::Protocol {
+                    reason: format!("daemon handler task failed: {err}"),
+                })?
+        }
     }
+}
+
+fn acquire_listener(
+    config: &DaemonServerConfig,
+) -> Result<(UnixListener, PathBuf, bool), DaemonError> {
+    match adopt_named_listeners(&[DEFAULT_SOCKET_NAME]) {
+        Ok(sockets) => {
+            if let Some(activated) = sockets.into_iter().next() {
+                let path = soro_service().socket_path().unwrap_or_else(|_| {
+                    config
+                        .runtime_dir
+                        .join(format!("soro-{}.sock", crate::protocol()))
+                });
+                return Ok((activated.listener, path, false));
+            }
+        }
+        Err(ActivationError::NotActivated | ActivationError::SocketNotFound(_)) => {}
+        Err(ActivationError::UnsafePath) => {
+            return Err(DaemonError::UnsafePath {
+                path: config.runtime_dir.clone(),
+            });
+        }
+        Err(err) => {
+            return Err(DaemonError::Service {
+                reason: err.to_string(),
+            });
+        }
+    }
+
+    let socket_path = config
+        .runtime_dir
+        .join(format!("soro-{}.sock", crate::protocol()));
+    match probe_socket(&socket_path).map_err(|err| map_path_error(err, &socket_path))? {
+        SocketProbe::Absent => {}
+        SocketProbe::Stale => {
+            remove_if_present(&socket_path).map_err(|source| DaemonError::Io {
+                path: socket_path.clone(),
+                source,
+            })?;
+        }
+        SocketProbe::Live => {
+            return Err(DaemonError::AlreadyRunning {
+                lock_path: socket_path,
+            });
+        }
+    }
+    let listener =
+        bind_private_socket(&socket_path).map_err(|err| map_path_error(err, &socket_path))?;
+    Ok((listener, socket_path, true))
 }
 
 fn map_path_error(err: PathError, path: &Path) -> DaemonError {

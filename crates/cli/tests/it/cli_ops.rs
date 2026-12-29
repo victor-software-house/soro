@@ -5,7 +5,8 @@ use rstest::rstest;
 use serde_json::Value;
 
 use crate::common::{
-    run_soro, snap_settings, stage_broken_fixture, stage_workspace_fixture, temp_dir,
+    run_soro, snap_settings, stage_broken_fixture, stage_sync_workspace_fixture,
+    stage_workspace_fixture, temp_dir,
 };
 
 #[rstest]
@@ -38,13 +39,17 @@ fn init_sync_lock_check_and_run_flow_works_end_to_end(_snap_settings: SettingsBi
     assert_eq!(init_out.code, 0, "init succeeds: {}", init_out.stderr);
     assert!(dir.path().join("catalog.yaml").exists(), "manifest created");
 
-    let suite = stage_workspace_fixture();
+    let suite = stage_sync_workspace_fixture();
     let dry = run_soro(suite.path(), &["sync", "--dry-run", "--format", "pretty"]);
     assert_eq!(dry.code, 0, "dry-run sync exits 0: {}", dry.stderr);
     assert_snapshot!("sync_dry_run_pretty", dry.stdout);
 
     let synced = run_soro(suite.path(), &["sync", "--format", "json"]);
     assert_eq!(synced.code, 0, "sync exits 0: {}", synced.stderr);
+    assert!(
+        suite.path().join("repos/alpha/README.md").is_file(),
+        "sync fetched and checked out real upstream commit"
+    );
     assert!(
         suite.path().join("catalog.lock").exists(),
         "sync writes catalog.lock"
@@ -144,4 +149,93 @@ fn skill_stub_describe_and_daemon_unit_render_cleanly(_snap_settings: SettingsBi
     );
     assert_eq!(unit.code, 0, "daemon unit exits 0: {}", unit.stderr);
     assert_snapshot!("daemon_unit_systemd", unit.stdout);
+
+    let plist = run_soro(
+        dir.path(),
+        &[
+            "daemon",
+            "unit",
+            "--target",
+            "launchd",
+            "--program",
+            "/usr/local/bin/soro",
+            "--socket",
+            "/tmp/soro-v1.sock",
+            "--format",
+            "pretty",
+        ],
+    );
+    assert_eq!(plist.code, 0, "launchd unit exits 0: {}", plist.stderr);
+    assert!(
+        plist.stdout.contains("<plist"),
+        "launchd unit prints XML plist"
+    );
+
+    let comp = run_soro(dir.path(), &["completion", "bash"]);
+    assert_eq!(comp.code, 0, "completion bash exits 0: {}", comp.stderr);
+    assert!(!comp.stdout.is_empty(), "completion emits script");
+}
+
+#[rstest]
+fn init_formats_lock_modes_filters_and_error_paths_are_covered() {
+    let dir = temp_dir();
+    let toml_out = run_soro(
+        dir.path(),
+        &[
+            "init",
+            "--dir",
+            "t",
+            "--manifest-format",
+            "toml",
+            "--repo-dir",
+            "foo: bar",
+            "--format",
+            "pretty",
+        ],
+    );
+    assert_eq!(toml_out.code, 0, "toml init exits 0: {}", toml_out.stderr);
+    let json_out = run_soro(
+        dir.path(),
+        &[
+            "init",
+            "--dir",
+            "j",
+            "--manifest-format",
+            "json",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(json_out.code, 0, "json init exits 0: {}", json_out.stderr);
+
+    let missing_cat = run_soro(dir.path(), &["list"]);
+    assert_eq!(missing_cat.code, 2, "missing catalog exits 2");
+
+    let suite = stage_sync_workspace_fixture();
+    let bad_jobs = run_soro(suite.path(), &["--jobs", "0", "list"]);
+    assert_eq!(bad_jobs.code, 2, "zero jobs exits 2");
+
+    let synced = run_soro(suite.path(), &["--jobs", "2", "sync", "--format", "pretty"]);
+    assert_eq!(synced.code, 0, "sync pretty exits 0: {}", synced.stderr);
+
+    let lock_full = run_soro(
+        suite.path(),
+        &["lock", "--refs", "full", "--format", "pretty"],
+    );
+    assert_eq!(
+        lock_full.code, 0,
+        "lock --refs full exits 0: {}",
+        lock_full.stderr
+    );
+
+    let bad_env = run_soro(suite.path(), &["exec", "--env", "NO_EQUALS", "--", "true"]);
+    assert_eq!(bad_env.code, 2, "malformed --env exits 2");
+
+    let fail_exec = run_soro(
+        suite.path(),
+        &[
+            "exec", "--repo", "alpha", "--env", "DEMO=1", "--", "sh", "-c", "exit 7",
+        ],
+    );
+    assert_ne!(fail_exec.code, 0, "failing exec reports non-zero outcome");
 }

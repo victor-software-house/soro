@@ -83,6 +83,18 @@ pub fn install_options_from_spec(spec: &ServiceSpec) -> InstallOptions {
 /// Returns [`DaemonError::Service`] if rendering or activation fails.
 pub fn install_service(spec: &ServiceSpec) -> Result<(), DaemonError> {
     let service = soro_service();
+    let installed_path = service.socket_path().map_err(|err| DaemonError::Service {
+        reason: err.to_string(),
+    })?;
+    if spec.socket_path != installed_path {
+        return Err(DaemonError::Service {
+            reason: format!(
+                "unsupported socket path {}; expected {}",
+                spec.socket_path.display(),
+                installed_path.display()
+            ),
+        });
+    }
     let args: Vec<OsString> = spec.args.iter().map(OsString::from).collect();
     let opts = install_options_from_spec(spec);
     install(&service, &spec.program, &args, &opts).map_err(|err| DaemonError::Service {
@@ -159,12 +171,13 @@ pub fn render_launchd_plist(spec: &ServiceSpec) -> Result<String, DaemonError> {
 #[cfg(not(target_os = "linux"))]
 fn render_systemd_units_portable(spec: &ServiceSpec) -> Result<SystemdUnits, DaemonError> {
     let label = soro_service().label();
-    let socket = path_utf8(&spec.socket_path)?;
+    let socket = check_systemd_directive("ListenStream", path_utf8(&spec.socket_path)?)?;
     let program = path_utf8(&spec.program)?;
 
-    let mut exec = format!(r#""{program}""#);
+    let mut exec = quote_systemd_arg(program)?;
     for arg in &spec.args {
-        let _ = write!(exec, r#" "{arg}""#);
+        exec.push(' ');
+        exec.push_str(&quote_systemd_arg(arg)?);
     }
 
     let mut socket_unit = String::new();
@@ -204,16 +217,70 @@ fn render_systemd_units_portable(spec: &ServiceSpec) -> Result<SystemdUnits, Dae
         let _ = writeln!(service_unit, "{line}");
     }
     if let Some(dir) = spec.working_dir.as_deref() {
-        let _ = writeln!(service_unit, "WorkingDirectory={}", path_utf8(dir)?);
+        let safe_dir = check_systemd_directive("WorkingDirectory", path_utf8(dir)?)?;
+        let _ = writeln!(service_unit, "WorkingDirectory={safe_dir}");
     }
     for (key, val) in &spec.env {
-        let _ = writeln!(service_unit, r#"Environment="{key}={val}""#);
+        let quoted_env = quote_systemd_env(key, val)?;
+        let _ = writeln!(service_unit, "Environment={quoted_env}");
     }
 
     Ok(SystemdUnits {
         socket_unit,
         service_unit,
     })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_systemd_directive<'a>(field: &str, text: &'a str) -> Result<&'a str, DaemonError> {
+    if text.contains(['\n', '\r', '\0']) {
+        return Err(DaemonError::Service {
+            reason: format!("{field} must not contain control newlines or zero bytes"),
+        });
+    }
+    Ok(text)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn quote_systemd_arg(value: &str) -> Result<String, DaemonError> {
+    let clean = check_systemd_directive("ExecStart", value)?;
+    let mut out = String::with_capacity(clean.len() + 2);
+    out.push('"');
+    for ch in clean.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn quote_systemd_env(key: &str, val: &str) -> Result<String, DaemonError> {
+    if key.is_empty() || key.contains(['=', '\n', '\r', '\0']) {
+        return Err(DaemonError::Service {
+            reason: format!("invalid systemd environment key `{key}`"),
+        });
+    }
+    let clean_val = check_systemd_directive("Environment", val)?;
+    let mut out = String::with_capacity(key.len() + clean_val.len() + 3);
+    out.push('"');
+    out.push_str(key);
+    out.push('=');
+    for ch in clean_val.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '%' => out.push_str("%%"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    Ok(out)
 }
 
 #[cfg(not(target_os = "macos"))]

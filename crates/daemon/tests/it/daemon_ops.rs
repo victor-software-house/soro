@@ -23,6 +23,15 @@ fn protocol_and_config_conversions_preserve_bounds() {
         cfg.idle_secs,
         "idle timeout propagated"
     );
+    let zero_idle = lifecycle_from_config(&DaemonConfig {
+        idle_secs: 0,
+        ..DaemonConfig::default()
+    });
+    assert_eq!(
+        zero_idle.idle_timeout.as_secs(),
+        0,
+        "zero idle_secs disables idle exit"
+    );
     assert_eq!(
         DaemonError::AlreadyRunning {
             lock_path: PathBuf::from("/tmp/daemon.lock")

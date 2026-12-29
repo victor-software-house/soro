@@ -62,12 +62,14 @@ pub enum SdkError {
         stderr: String,
     },
     /// Child process exceeded its timeout and was killed.
-    #[error("command `{}` timed out after {timeout_secs}s", argv.join(" "))]
+    #[error("command `{}` timed out after {timeout_secs}s: {stderr}", argv.join(" "))]
     ChildTimeout {
         /// Program and arguments run.
         argv: Vec<String>,
         /// Timeout in seconds.
         timeout_secs: u64,
+        /// Captured standard error output before termination.
+        stderr: String,
     },
     /// Parsing `forkctl --format json` output failed.
     #[error("parse forkctl json output: {reason}")]
@@ -109,6 +111,7 @@ impl SdkError {
             Self::ChildTimeout {
                 argv: _,
                 timeout_secs: _,
+                stderr: _,
             } => "soro.sdk.child_timeout",
             Self::ForkctlParse { reason: _ } => "soro.sdk.forkctl_parse",
             Self::Io { path: _, source: _ } => "soro.sdk.io",

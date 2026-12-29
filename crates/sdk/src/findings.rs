@@ -4,9 +4,91 @@ use std::collections::BTreeMap;
 
 use bok::EnumStr;
 use serde::Serialize;
-use soro_core::{CatalogLock, CheckoutMode, RepoLockStatus, ResolvedCatalog, hash_properties};
+use soro_core::{
+    CatalogLock, CheckoutMode, MirrorNameContext, MirrorNameTemplate, RepoLockStatus,
+    ResolvedCatalog, ResolvedRepo, hash_properties,
+};
 
 use crate::{error::SdkError, lock_io::lockfile_path};
+
+/// Normalizes an `owner/repo` slug or Git URL to a canonical HTTPS clone URL.
+#[must_use]
+pub(crate) fn canonical_upstream(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if !trimmed.contains("://") && !trimmed.contains(':') {
+        let mut parts = trimmed.split('/');
+        if let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next())
+            && !owner.is_empty()
+            && !repo.is_empty()
+        {
+            let repo_clean = repo.strip_suffix(".git").unwrap_or(repo);
+            return format!("https://github.com/{owner}/{repo_clean}.git");
+        }
+    }
+    trimmed.to_owned()
+}
+
+/// Extracts the branch name from a `pin` value, returning `None` for
+/// `"latest"`, commit hashes, and tag/non-branch refs.
+#[must_use]
+pub(crate) fn pin_as_branch(pin: &str) -> Option<&str> {
+    let trimmed = pin.trim();
+    if trimmed.is_empty() || trimmed == "latest" {
+        None
+    } else if let Some(branch) = trimmed.strip_prefix("refs/heads/") {
+        (!branch.is_empty()).then_some(branch)
+    } else if trimmed.starts_with("refs/")
+        || ((trimmed.len() == 40 || trimmed.len() == 64)
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Expands `repo.mirror.org` and `repo.mirror.name_pattern` into `org/name`.
+#[must_use]
+pub(crate) fn resolve_mirror_slug(
+    catalog: &ResolvedCatalog,
+    repo: &ResolvedRepo,
+) -> Option<String> {
+    let org = repo.mirror.org.as_deref()?;
+    let (owner, upstream_repo) = split_upstream_owner_repo(&repo.entry.upstream, &repo.key);
+    let catalog_name = catalog
+        .root_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("catalog");
+    let ctx = MirrorNameContext::builder()
+        .name(&repo.key)
+        .repo(upstream_repo)
+        .owner(owner)
+        .maybe_group(repo.entry.group.as_deref())
+        .catalog(catalog_name)
+        .build();
+    let mirror_name = MirrorNameTemplate::parse(&repo.mirror.name_pattern)
+        .and_then(|tpl| tpl.expand(&ctx))
+        .unwrap_or_else(|_| repo.key.clone());
+    Some(format!("{org}/{mirror_name}"))
+}
+
+fn split_upstream_owner_repo<'a>(upstream: &'a str, fallback_key: &'a str) -> (&'a str, &'a str) {
+    let trimmed = upstream
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches(".git");
+    let path_part = trimmed
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once('/').map(|(_, tail)| tail))
+        .or_else(|| trimmed.split_once(':').map(|(_, tail)| tail))
+        .unwrap_or(trimmed);
+    let mut rev = path_part.rsplit('/');
+    let repo_name = rev.next().filter(|s| !s.is_empty()).unwrap_or(fallback_key);
+    let owner_name = rev.next().filter(|s| !s.is_empty()).unwrap_or("unknown");
+    (owner_name, repo_name)
+}
 
 /// Severity level assigned to a [`CatalogFinding`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumStr)]
@@ -163,7 +245,7 @@ pub fn check_catalog_lock_drift(
             });
             continue;
         };
-        if locked.upstream != repo.entry.upstream {
+        if canonical_upstream(&locked.upstream) != canonical_upstream(&repo.entry.upstream) {
             findings.push(CatalogFinding::LockUpstreamDrift {
                 repo_key: key.clone(),
                 manifest_url: repo.entry.upstream.clone(),
@@ -176,12 +258,11 @@ pub fn check_catalog_lock_drift(
                 url: locked.upstream.clone(),
             });
         }
-        if let Some(org) = repo.mirror.org.as_deref() {
+        if let Some(mirror_repo) = resolve_mirror_slug(catalog, repo) {
             let props = repo.mirror.effective_custom_properties();
             let want_hash = hash_properties(&props);
-            let mirror_repo = format!("{org}/{key}");
             let current = locked.provisioned.as_ref().is_some_and(|prov| {
-                prov.custom_properties_hash == want_hash && prov.mirror_repo.starts_with(org)
+                prov.custom_properties_hash == want_hash && prov.mirror_repo == mirror_repo
             });
             if !current {
                 findings.push(CatalogFinding::MirrorUnprovisioned {
@@ -257,7 +338,8 @@ pub fn check_workspace_integrity(
             continue;
         }
         let abs = catalog.root_dir.join(&repo.rel_path);
-        if !abs.exists() {
+        let needs_worktree = matches!(repo.checkout, CheckoutMode::Clone | CheckoutMode::Submodule);
+        if !abs.exists() || (needs_worktree && !abs.join(".git").exists()) {
             findings.push(CatalogFinding::MissingCheckout {
                 repo_key: repo.key.clone(),
                 path: repo.rel_path.display().to_string(),
@@ -265,9 +347,7 @@ pub fn check_workspace_integrity(
             continue;
         }
         #[cfg(feature = "git")]
-        if matches!(repo.checkout, CheckoutMode::Clone | CheckoutMode::Submodule)
-            && soro_git::is_worktree_dirty(&abs)?
-        {
+        if needs_worktree && soro_git::is_worktree_dirty(&abs)? {
             findings.push(CatalogFinding::DirtyCheckout {
                 repo_key: repo.key.clone(),
                 path: repo.rel_path.display().to_string(),
@@ -286,7 +366,7 @@ fn check_submodules_on_disk(
     catalog: &ResolvedCatalog,
     findings: &mut Vec<CatalogFinding>,
 ) -> Result<(), SdkError> {
-    use std::fs;
+    use std::{fs, io::ErrorKind};
 
     use soro_git::{GitmodulesEntry, SubmoduleDrift, check_gitmodules_parity, parse_gitmodules};
 
@@ -302,7 +382,7 @@ fn check_submodules_on_disk(
                     name: repo.key.clone(),
                     path,
                     url: repo.entry.upstream.clone(),
-                    branch: (repo.entry.pin != "latest").then(|| repo.entry.pin.clone()),
+                    branch: pin_as_branch(&repo.entry.pin).map(str::to_owned),
                     extra: BTreeMap::new(),
                 },
             )
@@ -314,7 +394,13 @@ fn check_submodules_on_disk(
     let gm_path = catalog.root_dir.join(".gitmodules");
     let actual = match fs::read_to_string(&gm_path) {
         Ok(text) => parse_gitmodules(&gm_path, &text)?,
-        Err(_) => BTreeMap::new(),
+        Err(err) if err.kind() == ErrorKind::NotFound => BTreeMap::new(),
+        Err(source) => {
+            return Err(SdkError::Io {
+                path: gm_path,
+                source,
+            });
+        }
     };
     for drift in check_gitmodules_parity(&expected, &actual) {
         let (path, detail) = match drift {

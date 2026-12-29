@@ -10,14 +10,17 @@ use anyhow::Result;
 use soro_sdk::{
     CatalogFinding, EnvPolicy, FindingSeverity, InitMode, InitRequest, InitSummary, LockWriteMode,
     RunOptions, SdkError, SyncRequest, SyncSummary, block_on, check_fork_lag,
-    check_workspace_integrity,
+    check_pre_push_freshness, check_workspace_integrity,
     core::{DaemonConfig, LockRefsMode, ResolvedCatalog, discover_catalog, load_catalog},
     daemon::{
-        DaemonClient, DaemonServerConfig, ServiceSpec, install_service, render_launchd_plist,
-        render_systemd_units, soro_service, uninstall_service,
+        DaemonClient, DaemonServerConfig, ServiceSpec, install_service,
+        protocol as daemon_protocol, render_launchd_plist, render_systemd_units, soro_service,
+        uninstall_service,
     },
-    exec_command, init_catalog, inspect_status, lock_catalog, lockfile_path, read_lockfile,
-    run_task, select_repos, serve_daemon, sync_catalog,
+    exec_command,
+    git::gix,
+    init_catalog, inspect_status, lock_catalog, lockfile_path, read_lockfile, run_task,
+    select_repos, serve_daemon, sync_catalog,
 };
 
 use crate::{
@@ -101,6 +104,7 @@ fn resolve_catalog(
             return Err(CliDiagnostic::usage("--jobs must be at least 1".to_owned()).into_anyhow());
         }
         resolved.manifest.catalog.concurrency.network = jobs;
+        resolved.manifest.catalog.concurrency.local = jobs;
     }
     Ok(resolved)
 }
@@ -157,7 +161,12 @@ fn run_status(catalog: &ResolvedCatalog, args: &StatusArgs) -> Result<StatusRepo
     let repos = inspect_status(catalog, lock.as_ref(), &args.filter.as_repo_filter())
         .map_err(|err| CliDiagnostic::from(err).into_anyhow())?;
     let forks = if args.forks {
-        block_on(check_fork_lag(catalog, &args.forkctl_bin))
+        let mut filtered = catalog.clone();
+        let selected_keys: BTreeSet<&str> = repos.iter().map(|row| row.repo_key.as_str()).collect();
+        filtered
+            .repos
+            .retain(|key, _| selected_keys.contains(key.as_str()));
+        block_on(check_fork_lag(&filtered, &args.forkctl_bin))
             .map_err(|err| CliDiagnostic::from(err).into_anyhow())?
             .map_err(|err| CliDiagnostic::from(err).into_anyhow())?
             .0
@@ -205,8 +214,14 @@ fn run_check(catalog: &ResolvedCatalog, args: &CheckArgs) -> Result<CheckReport>
         .collect();
     let mut findings = check_workspace_integrity(catalog, lock.as_ref())
         .map_err(|err| CliDiagnostic::from(err).into_anyhow())?;
+    if let Some(locked) = lock.as_ref() {
+        let live_branches = collect_local_remote_branch_tips(catalog, &selected_keys);
+        findings.extend(check_pre_push_freshness(catalog, locked, &live_branches));
+    }
     if args.forks {
-        let (_, fork_findings) = block_on(check_fork_lag(catalog, &args.forkctl_bin))
+        let mut filtered = catalog.clone();
+        filtered.repos.retain(|key, _| selected_keys.contains(key));
+        let (_, fork_findings) = block_on(check_fork_lag(&filtered, &args.forkctl_bin))
             .map_err(|err| CliDiagnostic::from(err).into_anyhow())?
             .map_err(|err| CliDiagnostic::from(err).into_anyhow())?;
         findings.extend(fork_findings);
@@ -326,6 +341,45 @@ fn run_exec(catalog: &ResolvedCatalog, args: &ExecArgs) -> Result<TaskReport> {
     })
 }
 
+fn collect_local_remote_branch_tips(
+    catalog: &ResolvedCatalog,
+    selected_keys: &BTreeSet<String>,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut live = BTreeMap::new();
+    for key in selected_keys {
+        let Some(repo_entry) = catalog.repos.get(key) else {
+            continue;
+        };
+        let abs = catalog.root_dir.join(&repo_entry.rel_path);
+        let Ok(repo) = gix::open(&abs) else {
+            continue;
+        };
+        let Ok(platform) = repo.references() else {
+            continue;
+        };
+        let Ok(iter) = platform.prefixed("refs/remotes/origin/") else {
+            continue;
+        };
+        let mut branches = BTreeMap::new();
+        for mut reference in iter.flatten() {
+            let full = reference.name().as_bstr().to_string();
+            let Some(branch) = full.strip_prefix("refs/remotes/origin/") else {
+                continue;
+            };
+            if branch == "HEAD" {
+                continue;
+            }
+            if let Ok(oid) = reference.peel_to_id() {
+                branches.insert(branch.to_owned(), oid.to_string());
+            }
+        }
+        if !branches.is_empty() {
+            live.insert(key.clone(), branches);
+        }
+    }
+    live
+}
+
 fn default_runtime_dir() -> PathBuf {
     env::var_os("XDG_RUNTIME_DIR")
         .filter(|val| !val.is_empty())
@@ -335,7 +389,7 @@ fn default_runtime_dir() -> PathBuf {
 }
 
 fn default_socket_path() -> PathBuf {
-    default_runtime_dir().join("soro.sock")
+    default_runtime_dir().join(format!("soro-{}.sock", daemon_protocol()))
 }
 
 fn current_program_path(explicit: Option<PathBuf>) -> PathBuf {
@@ -394,9 +448,14 @@ fn run_daemon(action: DaemonAction) -> Result<Report> {
             stdout_log,
             stderr_log,
         } => {
+            let service_socket = socket.unwrap_or_else(|| {
+                soro_service()
+                    .socket_path()
+                    .unwrap_or_else(|_| default_socket_path())
+            });
             let spec = ServiceSpec::builder()
                 .program(current_program_path(program))
-                .socket_path(socket.unwrap_or_else(default_socket_path))
+                .socket_path(service_socket)
                 .maybe_stdout_log(stdout_log)
                 .maybe_stderr_log(stderr_log)
                 .build();

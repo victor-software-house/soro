@@ -52,12 +52,12 @@ impl Present for Report {
         match self {
             Self::Lock(report) => report.outcome(),
             Self::Check(report) => report.outcome(),
+            Self::Task(report) => report.outcome(),
             Self::Init(_)
             | Self::List(_)
             | Self::Tree(_)
             | Self::Status(_)
             | Self::Sync(_)
-            | Self::Task(_)
             | Self::DaemonStatus(_)
             | Self::DaemonAction(_)
             | Self::DaemonUnit(_)
@@ -359,13 +359,27 @@ impl Present for TaskReport {
                 Column::text("output"),
             ]);
             for row in &self.results {
-                let status = if row.skipped_missing { "skipped" } else { "ok" };
-                let preview = row.stdout.trim();
+                let status = if row.error.is_some() {
+                    "failed"
+                } else if row.skipped_missing {
+                    "skipped"
+                } else {
+                    "ok"
+                };
+                let preview = row.error.as_deref().unwrap_or_else(|| row.stdout.trim());
                 table = table.row([row.repo_key.clone(), status.to_owned(), preview.to_owned()]);
             }
             doc = doc.table(table);
         }
         doc
+    }
+
+    fn outcome(&self) -> Outcome {
+        if self.results.iter().any(|row| row.error.is_some()) {
+            Outcome::Error
+        } else {
+            Outcome::Success
+        }
     }
 }
 

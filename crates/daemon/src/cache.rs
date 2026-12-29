@@ -79,6 +79,25 @@ impl WarmStore {
         }
     }
 
+    /// Looks up a warm entry for `repo_key` only when it is still within the
+    /// fresh horizon.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaemonError::Cache`] if reading or decoding fails.
+    pub fn get_fresh(&self, repo_key: &str) -> Result<Option<WarmEntry>, DaemonError> {
+        let key = build_key(repo_key)?;
+        match self
+            .cache
+            .lookup::<WarmEntry>(&key)
+            .map_err(|err| DaemonError::Cache {
+                reason: err.to_string(),
+            })? {
+            Lookup::Fresh(cached) => Ok(Some(cached.value)),
+            Lookup::Stale(_) | Lookup::Miss => Ok(None),
+        }
+    }
+
     /// Returns the number of keys stored during this daemon's lifetime.
     #[must_use]
     pub fn cached_count(&self) -> usize {
