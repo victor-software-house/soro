@@ -59,14 +59,14 @@ deny = [
     { crate = "struct-mapper", reason = "compose structs or use bok::Partial instead of shadow DTO mappers" },
     { crate = "frunk", reason = "compose structs or use bok::Partial instead of shadow DTO mappers" },
     { crate = "ctl-git", wrappers = ["soro-git"], reason = "Git protocol and checkout operations stay isolated in soro-git" },
-    { crate = "gix", wrappers = ["ctl-git"], reason = "pure-Rust Git access stays isolated in ctl-git (and soro-git once added)" },
+    { crate = "gix", wrappers = ["ctl-git"], reason = "pure-Rust Git access stays isolated in ctl-git (re-exported to soro-git)" },
     { crate = "ctl-forge", wrappers = ["soro-forge"], reason = "forge GraphQL and REST APIs stay isolated in soro-forge" },
-    { crate = "reqwest", wrappers = ["ctl-forge", "ctl-git"], reason = "HTTP/TLS stack stays isolated in ctl-forge and ctl-git" },
+    { crate = "reqwest", wrappers = ["ctl-forge", "ctl-git", "soro-git", "soro-forge"], reason = "HTTP/TLS stack stays isolated in ctl-forge, ctl-git, soro-git, and soro-forge" },
     { crate = "unixd", wrappers = ["soro-daemon"], reason = "daemon runtime and socket transport stay isolated in soro-daemon" },
     { crate = "unixd-os", wrappers = ["unixd", "unixd-cache", "unixd-protocol", "unixd-service", "unixd-tokio"], reason = "OS socket and flock helpers stay isolated behind unixd" },
     { crate = "unixd-cache", wrappers = ["unixd"], reason = "daemon cache stays isolated behind unixd" },
     { crate = "unixd-service", wrappers = ["unixd"], reason = "launchd and systemd service rendering stays isolated behind unixd" },
-    { crate = "tokio", wrappers = ["reqwest", "hyper", "hyper-rustls", "hyper-util", "js-sys", "tokio-rustls", "tokio-util", "tower", "unixd-tokio"], reason = "soro-core stays synchronous; tokio stays isolated to transport and daemon crates" },
+    { crate = "tokio", wrappers = ["reqwest", "hyper", "hyper-rustls", "hyper-util", "h2", "js-sys", "tokio-rustls", "tokio-util", "tower", "unixd-tokio", "deadpool", "wiremock", "soro-git", "soro-forge"], reason = "soro-core stays synchronous; tokio stays isolated to transport, daemon, and test harnesses" },
 ]
 skip = [
     { crate = "hashbrown@0.16", reason = "clru 0.6.3 (via gix 0.91.0) requires hashbrown 0.16 while indexmap requires 0.17" },

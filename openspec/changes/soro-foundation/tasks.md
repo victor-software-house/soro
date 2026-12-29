@@ -11,12 +11,15 @@
 
 ## Phase 1: `soro-core` (Manifest, Lockfile, and Planner)
 
-- [ ] 1.1 Add multi-format catalog loading via [ctl-input][ctl-core], `import` graph resolution, and [bok][bok] `Defaults`.
+- [x] 1.1 Add multi-format catalog loading via [ctl-input][ctl-core], `import` graph resolution, and [bok][bok] `Defaults`.
   Verify: `rstest`, `ctl-fixture`, and `insta` tests cover YAML, TOML, JSON, JSON with comments, three-level imports, cycles, and duplicate keys.
-- [ ] 1.2 Add mirror name templates, `tags_expr` boolean filter parsing, and `globset` branch, tag, and asset matchers.
+  Evidence (2026-12-29 UTC): [PR 3][soro#3] at [a690cb6][commit-a690cb6]; [CI][run-52477188359] and [PR verify][run-52476590265] passed.
+- [x] 1.2 Add mirror name templates, `tags_expr` boolean filter parsing, and `globset` branch, tag, and asset matchers.
   Verify: `rstest` cases prove variable substitution, boolean precedence, and glob rules.
-- [ ] 1.3 Add fixed `catalog.lock` output (`summary` and `full` modes) and the pure sync planner.
+  Evidence (2026-12-29 UTC): merged via [PR 3][soro#3] at [a690cb6][commit-a690cb6] with [patterns.rs][core-patterns-test] passing under [CI][run-52477188359].
+- [x] 1.3 Add fixed `catalog.lock` output (`summary` and `full` modes) and the pure sync planner.
   Verify: `insta` snapshots lock every `SyncPlan` case: fast-forward, archive diverged, deleted ref, moved tag, rename follow, and deleted upstream.
+  Evidence (2026-12-29 UTC): merged via [PR 3][soro#3] at [a690cb6][commit-a690cb6] with six reviewed `insta` snapshots in [lock_and_plan.rs][core-plan-test] verified by [CI][run-52477188359].
 
 ## Phase 2: `soro-git` and `soro-forge`
 
@@ -57,7 +60,10 @@
 
 [bok]: https://github.com/victor-software-house/bok
 [commit-016a48b]: https://github.com/victor-software-house/soro/commit/016a48be2570d0aa16795a9dff41bf93a926eb5e
+[commit-a690cb6]: https://github.com/victor-software-house/soro/commit/a690cb6
 [commit-fda865d]: https://github.com/victor-software-house/soro/commit/fda865df88722d02f4f5c66d03c70a98af021454
+[core-patterns-test]: ../../../crates/core/tests/it/patterns.rs
+[core-plan-test]: ../../../crates/core/tests/it/lock_and_plan.rs
 [ctl-core]: https://github.com/victor-software-house/ctl-core
 [run-52466290163]: https://github.com/victor-software-house/soro/actions/runs/52466290163
 [run-52466290174]: https://github.com/victor-software-house/soro/actions/runs/52466290174
@@ -65,6 +71,9 @@
 [run-52469409292]: https://github.com/victor-software-house/soro/actions/runs/52469409292
 [run-52469409316]: https://github.com/victor-software-house/soro/actions/runs/52469409316
 [run-52470051101]: https://github.com/victor-software-house/soro/actions/runs/52470051101
+[run-52476590265]: https://github.com/victor-software-house/soro/actions/runs/52476590265
+[run-52477188359]: https://github.com/victor-software-house/soro/actions/runs/52477188359
 [soro#1]: https://github.com/victor-software-house/soro/pull/1
 [soro#2]: https://github.com/victor-software-house/soro/pull/2
+[soro#3]: https://github.com/victor-software-house/soro/pull/3
 [unixd]: https://github.com/victor-software-house/unixd

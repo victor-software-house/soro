@@ -15,7 +15,7 @@ deny_bans:
     wrappers:
     - soro-git
 -   crate: gix
-    reason: pure-Rust Git access stays isolated in ctl-git (and soro-git once added)
+    reason: pure-Rust Git access stays isolated in ctl-git (re-exported to soro-git)
     wrappers:
     - ctl-git
 -   crate: ctl-forge
@@ -23,10 +23,12 @@ deny_bans:
     wrappers:
     - soro-forge
 -   crate: reqwest
-    reason: HTTP/TLS stack stays isolated in ctl-forge and ctl-git
+    reason: HTTP/TLS stack stays isolated in ctl-forge, ctl-git, soro-git, and soro-forge
     wrappers:
     - ctl-forge
     - ctl-git
+    - soro-git
+    - soro-forge
 -   crate: unixd
     reason: daemon runtime and socket transport stay isolated in soro-daemon
     wrappers:
@@ -48,18 +50,23 @@ deny_bans:
     wrappers:
     - unixd
 -   crate: tokio
-    reason: soro-core stays synchronous; tokio stays isolated to transport and daemon
-        crates
+    reason: soro-core stays synchronous; tokio stays isolated to transport, daemon,
+        and test harnesses
     wrappers:
     - reqwest
     - hyper
     - hyper-rustls
     - hyper-util
+    - h2
     - js-sys
     - tokio-rustls
     - tokio-util
     - tower
     - unixd-tokio
+    - deadpool
+    - wiremock
+    - soro-git
+    - soro-forge
 deny_ignore: []
 deny_licenses:
 -   license: BSD-3-Clause

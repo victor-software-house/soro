@@ -16,12 +16,27 @@ rustdoc-args = ["--cap-lints", "warn"]
 
 [features]
 default = []
-push = ["ctl-git/push"]
+push = ["ctl-git/push", "dep:base64", "dep:reqwest"]
 
 [dependencies]
+base64 = { workspace = true, optional = true }
+bok = { workspace = true, features = ["builder", "std"] }
 ctl-git.workspace = true
+reqwest = { workspace = true, optional = true }
+serde.workspace = true
 soro-core.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+ctl-fixture.workspace = true
+rstest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+wiremock.workspace = true
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
 
 [lints]
 workspace = true

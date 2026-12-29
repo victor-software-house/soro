@@ -4,27 +4,34 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub mod checkout;
 pub mod error;
+pub mod gitmodules;
+#[cfg(feature = "push")]
+#[cfg_attr(docsrs, doc(cfg(feature = "push")))]
+pub mod probe;
+#[cfg(feature = "push")]
+#[cfg_attr(docsrs, doc(cfg(feature = "push")))]
+pub mod push;
 
-pub use ctl_git::{RemoteRepo, RepoSlug, parse_remote, parse_slug};
+#[cfg(feature = "push")]
+pub use ctl_git::{AllowedHosts, HttpAuth, Lease, PushError, PushOutcome};
+pub use ctl_git::{RemoteRepo, RepoSlug, gix, parse_remote, parse_slug};
 pub use soro_core::CheckoutMode;
 
-pub use crate::error::GitError;
-
-#[cfg(test)]
-mod tests {
-    use ctl_git::RepoError;
-
-    use super::{GitError, parse_slug};
-
-    #[test]
-    fn git_error_codes_cover_remote_and_repo() {
-        let remote_err = GitError::from(parse_slug("not-a-slug").expect_err("invalid slug"));
-        assert_eq!(remote_err.code(), "soro.git.remote", "remote error code");
-
-        let repo_err = GitError::from(RepoError::MissingRemoteUrl {
-            name: "origin".to_owned(),
-        });
-        assert_eq!(repo_err.code(), "soro.git.repo", "repo error code");
-    }
-}
+pub use crate::{
+    checkout::{
+        CheckoutOutcome, CheckoutSpec, head_commit_hex, is_ancestor, is_worktree_dirty,
+        prepare_checkout,
+    },
+    error::GitError,
+    gitmodules::{
+        GitmodulesEntry, SubmoduleDrift, check_gitmodules_parity, parse_gitmodules,
+        render_gitmodules, sync_gitmodules_file,
+    },
+};
+#[cfg(feature = "push")]
+pub use crate::{
+    probe::{ProbeRequest, RemoteRefSnapshot, discover_upload_refs},
+    push::{MirrorPushContext, RefActionResult, execute_ref_action},
+};
