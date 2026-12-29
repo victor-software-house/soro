@@ -473,7 +473,10 @@ mod phase6_hardening_tests {
         write_lockfile_atomic,
     };
 
-    use crate::common::{stage_mixed_sync_and_probe_workspace, temp_workspace};
+    use crate::common::{
+        read_text, stage_mixed_sync_and_probe_workspace, stage_swapped_submodule_failure_workspace,
+        temp_workspace,
+    };
 
     #[tokio::test]
     async fn mixed_sync_aggregates_failures_and_persists_successful_repos() {
@@ -681,6 +684,45 @@ mod phase6_hardening_tests {
         assert!(
             trunc.truncated,
             "truncated flag set when output exceeds cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn swapped_failed_submodules_preserve_prior_gitmodules_by_name() {
+        let dir = stage_swapped_submodule_failure_workspace();
+        let catalog =
+            load_catalog(&dir.path().join("catalog.yaml")).expect("loads swapped catalog");
+
+        let err = sync_catalog(
+            &catalog,
+            &SyncRequest {
+                filter: RepoFilter::default(),
+                dry_run: false,
+                locked: false,
+                run_hooks: false,
+            },
+        )
+        .await
+        .expect_err("both swapped submodules fail to sync");
+        assert_eq!(
+            err.code(),
+            "soro.sdk.sync_partial_failure",
+            "returns partial failure error"
+        );
+
+        let gm_text = read_text(&dir.path().join(".gitmodules"));
+        let parsed = soro_git::parse_gitmodules(&dir.path().join(".gitmodules"), &gm_text)
+            .expect("parses preserved gitmodules");
+        assert_eq!(parsed.len(), 2, "both prior submodule entries preserved");
+        assert_eq!(parsed["repos/slot-a"].name, "bad_a");
+        assert_eq!(
+            parsed["repos/slot-a"].url,
+            "https://github.com/acme/old-bad-a.git"
+        );
+        assert_eq!(parsed["repos/slot-b"].name, "bad_b");
+        assert_eq!(
+            parsed["repos/slot-b"].url,
+            "https://github.com/acme/old-bad-b.git"
         );
     }
 }

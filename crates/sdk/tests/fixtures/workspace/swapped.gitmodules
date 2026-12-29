@@ -1,0 +1,6 @@
+[submodule "bad_a"]
+	path = repos/slot-a
+	url = https://github.com/acme/old-bad-a.git
+[submodule "bad_b"]
+	path = repos/slot-b
+	url = https://github.com/acme/old-bad-b.git

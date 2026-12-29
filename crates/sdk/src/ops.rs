@@ -698,14 +698,23 @@ fn persist_gitmodules_preserving_failed(
             }
         };
         for key in failed_keys {
+            if let Some(repo) = catalog.repos.get(key) {
+                entries.remove(&repo.rel_path.display().to_string());
+            }
+        }
+        for key in failed_keys {
             let Some(repo) = catalog.repos.get(key) else {
                 continue;
             };
             let path = repo.rel_path.display().to_string();
-            entries.remove(&path);
             let previous = existing
-                .get(&path)
-                .or_else(|| existing.values().find(|entry| entry.name == *key));
+                .values()
+                .find(|entry| entry.name == *key)
+                .or_else(|| {
+                    existing
+                        .get(&path)
+                        .filter(|entry| !catalog.repos.contains_key(&entry.name))
+                });
             if let Some(prev_entry) = previous {
                 entries
                     .entry(prev_entry.path.clone())
