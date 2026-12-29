@@ -3122,7 +3122,7 @@ dependencies = [
 
 [[package]]
 name = "soro"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3140,7 +3140,7 @@ dependencies = [
 
 [[package]]
 name = "soro-core"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "blake3",
  "bok",
@@ -3156,7 +3156,7 @@ dependencies = [
 
 [[package]]
 name = "soro-daemon"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "bok",
  "insta",
@@ -3171,7 +3171,7 @@ dependencies = [
 
 [[package]]
 name = "soro-forge"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "bok",
  "ctl-forge",
@@ -3187,7 +3187,7 @@ dependencies = [
 
 [[package]]
 name = "soro-git"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "base64 0.23.1",
  "bok",
@@ -3205,7 +3205,7 @@ dependencies = [
 
 [[package]]
 name = "soro-sdk"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "bok",
  "ctl-fixture",
