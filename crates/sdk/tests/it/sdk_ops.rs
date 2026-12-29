@@ -761,9 +761,10 @@ mod phase6_hardening_tests {
             "soro.sdk.sync_partial_failure",
             "returns partial failure error"
         );
-        let failures = match err {
-            SdkError::SyncPartialFailure { failures } => failures,
-            other => Vec::from([other.to_string()]),
+        let failures = if let SdkError::SyncPartialFailure { failures } = err {
+            failures
+        } else {
+            Vec::from([err.to_string()])
         };
         assert_eq!(
             failures.last().map(String::as_str),
