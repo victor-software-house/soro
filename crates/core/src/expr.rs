@@ -192,16 +192,18 @@ fn tokenize(input: &str) -> Result<Vec<Token>, CoreError> {
             }
             _ => {
                 let start = index;
+                let mut in_class = false;
                 while let Some(&ch) = bytes.get(index) {
-                    let in_class = bytes
-                        .get(start..index)
-                        .and_then(|word| word.iter().rev().find(|b| matches!(**b, b'[' | b']')))
-                        == Some(&b'[');
                     if ch.is_ascii_whitespace()
                         || matches!(ch, b'(' | b')' | b'&' | b'|')
                         || (ch == b'!' && !in_class)
                     {
                         break;
+                    }
+                    match ch {
+                        b'[' => in_class = true,
+                        b']' => in_class = false,
+                        _ => {}
                     }
                     index += 1;
                 }
