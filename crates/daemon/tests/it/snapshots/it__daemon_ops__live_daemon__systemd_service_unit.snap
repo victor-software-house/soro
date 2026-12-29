@@ -1,0 +1,17 @@
+---
+source: crates/daemon/tests/it/daemon_ops.rs
+expression: systemd.service_unit
+---
+[Unit]
+Description=soro-v1
+Requires=soro-v1.socket
+After=soro-v1.socket
+StartLimitIntervalSec=10
+StartLimitBurst=100
+
+[Service]
+ExecStart="/usr/local/bin/soro" "daemon" "start"
+StandardOutput=journal
+StandardError=journal
+WorkingDirectory=/workspace
+Environment="SORO_LOG=info"

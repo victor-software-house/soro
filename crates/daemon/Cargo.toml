@@ -17,13 +17,32 @@ rustdoc-args = ["--cap-lints", "warn"]
 [features]
 default = ["client"]
 client = ["unixd/client"]
-server = ["unixd/rpc", "unixd/mux", "unixd/cache", "unixd/service", "unixd/tokio"]
+server = [
+  "unixd/rpc",
+  "unixd/cache",
+  "unixd/service",
+  "unixd/tokio",
+  "dep:tokio",
+]
 full = ["client", "server"]
 
 [dependencies]
+bok = { workspace = true, features = ["builder", "std"] }
+serde.workspace = true
 soro-core.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"], optional = true }
 unixd.workspace = true
+
+[dev-dependencies]
+insta = { workspace = true, features = ["yaml"] }
+rstest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
 
 [lints]
 workspace = true
