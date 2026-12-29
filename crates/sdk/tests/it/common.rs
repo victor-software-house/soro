@@ -18,6 +18,12 @@ pub(crate) fn create_dir(path: &Path) {
 
 #[cfg(all(feature = "git", feature = "tasks"))]
 #[expect(clippy::expect_used, reason = "integration test helper")]
+pub(crate) fn read_text(path: &Path) -> String {
+    fs::read_to_string(path).expect("reads test file")
+}
+
+#[cfg(all(feature = "git", feature = "tasks"))]
+#[expect(clippy::expect_used, reason = "integration test helper")]
 fn run_git(cwd: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(cwd)
@@ -86,4 +92,73 @@ pub(crate) fn stage_mixed_sync_and_probe_workspace() -> (TempDir, String) {
     )
     .expect("writes seed gitmodules");
     (dir, origin_str.to_owned())
+}
+
+#[cfg(all(feature = "git", feature = "tasks"))]
+#[expect(clippy::expect_used, reason = "integration test helper")]
+pub(crate) fn stage_swapped_submodule_failure_workspace() -> TempDir {
+    let (dir, origin_str) = stage_mixed_sync_and_probe_workspace();
+    let bad_one = dir.path().join("missing-one.git");
+    let bad_two = dir.path().join("missing-two.git");
+    let bad_three = dir.path().join("missing-three.git");
+    let catalog = [
+        "schema: 1",
+        "catalog:",
+        "  dir: repos",
+        "  checkout: submodule",
+        "repos:",
+        "  good:",
+        &format!("    upstream: {origin_str}"),
+        "    pin: main",
+        "  bad_a:",
+        "    path: slot-b",
+        &format!("    upstream: {}", bad_one.to_str().expect("utf8 bad_one")),
+        "  bad_b:",
+        "    path: slot-a",
+        &format!("    upstream: {}", bad_two.to_str().expect("utf8 bad_two")),
+        "  legacy_mod:",
+        &format!(
+            "    upstream: {}",
+            bad_three.to_str().expect("utf8 bad_three")
+        ),
+        "",
+    ]
+    .join("\n");
+    fs::write(dir.path().join("catalog.yaml"), catalog).expect("writes swapped catalog");
+    fs::write(
+        dir.path().join(".gitmodules"),
+        ctl_fixture::fixture!("workspace/swapped.gitmodules").text(),
+    )
+    .expect("writes swapped gitmodules");
+    dir
+}
+
+#[cfg(all(feature = "git", feature = "tasks"))]
+#[expect(clippy::expect_used, reason = "integration test helper")]
+pub(crate) fn stage_conflicting_submodule_swap_workspace() -> TempDir {
+    let (dir, origin_str) = stage_mixed_sync_and_probe_workspace();
+    let bad_one = dir.path().join("missing-one.git");
+    let catalog = [
+        "schema: 1",
+        "catalog:",
+        "  dir: repos",
+        "  checkout: submodule",
+        "repos:",
+        "  good:",
+        "    path: slot-a",
+        &format!("    upstream: {origin_str}"),
+        "    pin: main",
+        "  bad_a:",
+        "    path: slot-b",
+        &format!("    upstream: {}", bad_one.to_str().expect("utf8 bad_one")),
+        "",
+    ]
+    .join("\n");
+    fs::write(dir.path().join("catalog.yaml"), catalog).expect("writes conflict catalog");
+    fs::write(
+        dir.path().join(".gitmodules"),
+        ctl_fixture::fixture!("workspace/swapped.gitmodules").text(),
+    )
+    .expect("writes conflict gitmodules");
+    dir
 }
