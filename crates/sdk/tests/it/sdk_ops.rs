@@ -458,3 +458,229 @@ fn canonical_upstream_and_lock_coercion_reject_summary_expansion() {
         "release expansion error code"
     );
 }
+
+#[cfg(all(feature = "git", feature = "tasks"))]
+mod phase6_hardening_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use soro_core::{
+        CatalogLock, LockedReleases, LockedRepo, LockedTags, RepoLockStatus, load_catalog,
+    };
+    use soro_sdk::{
+        CatalogFinding, ChildSpec, EnvPolicy, FindingSeverity, RepoFilter, SyncRequest,
+        check_pre_push_freshness, check_pre_push_freshness_with_cached, lockfile_path,
+        probe_live_branch_tips, read_lockfile, run_child_bounded, sync_catalog,
+        write_lockfile_atomic,
+    };
+
+    use crate::common::{stage_mixed_sync_and_probe_workspace, temp_workspace};
+
+    #[tokio::test]
+    async fn mixed_sync_aggregates_failures_and_persists_successful_repos() {
+        let (dir, _) = stage_mixed_sync_and_probe_workspace();
+        let catalog = load_catalog(&dir.path().join("catalog.yaml")).expect("loads mixed catalog");
+
+        let mut seed_lock = CatalogLock::default();
+        seed_lock.repos.insert(
+            "bad_a".to_owned(),
+            LockedRepo {
+                repo_id: None,
+                upstream: catalog.repos["bad_a"].entry.upstream.clone(),
+                default_branch: None,
+                checkout_rev: Some("1111111111111111111111111111111111111111".to_owned()),
+                branches: BTreeMap::new(),
+                tags: LockedTags::default(),
+                releases: LockedReleases::default(),
+                provisioned: None,
+                status: RepoLockStatus::Active,
+            },
+        );
+        let lock_path = lockfile_path(&catalog.root_dir);
+        write_lockfile_atomic(&lock_path, &seed_lock).expect("writes seed lock");
+
+        let err = sync_catalog(
+            &catalog,
+            &SyncRequest {
+                filter: RepoFilter::default(),
+                dry_run: false,
+                locked: false,
+                run_hooks: false,
+            },
+        )
+        .await
+        .expect_err("mixed sync returns aggregated error");
+        assert_eq!(
+            err.code(),
+            "soro.sdk.sync_partial_failure",
+            "partial failure code"
+        );
+        let msg = err.to_string();
+        let first_pos = msg.find("bad_a:").expect("reports bad_a");
+        let second_pos = msg.find("bad_b:").expect("reports bad_b");
+        assert!(first_pos < second_pos, "errors keep catalog order");
+
+        let persisted = read_lockfile(&lock_path)
+            .expect("reads persisted lock")
+            .expect("lock written");
+        assert!(
+            persisted.repos["good"].checkout_rev.is_some(),
+            "successful repo head persisted"
+        );
+        assert_eq!(
+            persisted.repos["bad_a"].checkout_rev.as_deref(),
+            Some("1111111111111111111111111111111111111111"),
+            "failed repo keeps previous lock rev"
+        );
+    }
+
+    fn build_probe_lock(catalog: &soro_core::ResolvedCatalog) -> CatalogLock {
+        let mut lock = CatalogLock::default();
+        for key in ["good", "bad_a"] {
+            lock.repos.insert(
+                key.to_owned(),
+                LockedRepo {
+                    repo_id: None,
+                    upstream: catalog.repos[key].entry.upstream.clone(),
+                    default_branch: None,
+                    checkout_rev: None,
+                    branches: BTreeMap::from([
+                        (
+                            "main".to_owned(),
+                            "0000000000000000000000000000000000000000".to_owned(),
+                        ),
+                        (
+                            "deleted-branch".to_owned(),
+                            "2222222222222222222222222222222222222222".to_owned(),
+                        ),
+                    ]),
+                    tags: LockedTags::default(),
+                    releases: LockedReleases::default(),
+                    provisioned: None,
+                    status: RepoLockStatus::Active,
+                },
+            );
+        }
+        lock
+    }
+
+    #[tokio::test]
+    async fn live_probe_uses_exact_ref_patterns_and_surfaces_probe_failures() {
+        let (dir, _) = stage_mixed_sync_and_probe_workspace();
+        let mut catalog =
+            load_catalog(&dir.path().join("catalog.yaml")).expect("loads probe catalog");
+        let _ = sync_catalog(
+            &catalog,
+            &SyncRequest {
+                filter: RepoFilter::builder()
+                    .only_repos(&["good".to_owned()])
+                    .build(),
+                dry_run: false,
+                locked: false,
+                run_hooks: false,
+            },
+        )
+        .await
+        .expect("syncs good repo");
+
+        let mut lock = build_probe_lock(&catalog);
+        let selected: BTreeSet<String> = ["good".to_owned(), "bad_a".to_owned()].into();
+        let report = probe_live_branch_tips(&catalog, &lock, &selected).await;
+
+        assert_eq!(
+            report.live_branches["good"]
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["main".to_owned()],
+            "exact pattern excludes feature/main"
+        );
+        assert!(
+            report.failures.iter().any(|f| {
+                f.repo_key == "bad_a"
+                    && !f.used_cached_tips
+                    && f.severity() == FindingSeverity::Error
+            }),
+            "unreachable repo without checkout emits error failure"
+        );
+
+        let freshness = check_pre_push_freshness(&catalog, &lock, &report.live_branches);
+        assert!(
+            freshness.iter().any(|f| matches!(
+                f,
+                CatalogFinding::MirrorBehind {
+                    repo_key,
+                    branch,
+                    mirror_oid: _,
+                    upstream_oid,
+                } if repo_key == "good" && branch == "deleted-branch" && upstream_oid == "<deleted>"
+            )),
+            "deleted upstream branch is surfaced"
+        );
+
+        catalog.repos.get_mut("good").expect("good").entry.upstream =
+            dir.path().join("gone.git").display().to_string();
+        let cached_report =
+            probe_live_branch_tips(&catalog, &lock, &BTreeSet::from(["good".to_owned()])).await;
+        assert!(
+            cached_report.cached_keys.contains("good"),
+            "cached_keys tracks fallback repo"
+        );
+        assert!(
+            cached_report.failures.iter().any(|f| {
+                f.repo_key == "good"
+                    && f.used_cached_tips
+                    && f.severity() == FindingSeverity::Warning
+            }),
+            "unreachable repo with local checkout warns and uses cached tips"
+        );
+
+        let cached_freshness = check_pre_push_freshness_with_cached(
+            &catalog,
+            &lock,
+            &cached_report.live_branches,
+            &cached_report.cached_keys,
+        );
+        assert!(
+            !cached_freshness.iter().any(|f| matches!(
+                f,
+                CatalogFinding::MirrorBehind {
+                    repo_key: _,
+                    branch: _,
+                    mirror_oid: _,
+                    upstream_oid,
+                } if upstream_oid == "<deleted>"
+            )),
+            "cached fallback does not fabricate deleted branch errors"
+        );
+
+        lock.repos.get_mut("bad_a").expect("bad_a").status = RepoLockStatus::UpstreamDeleted;
+        let deleted_report =
+            probe_live_branch_tips(&catalog, &lock, &BTreeSet::from(["bad_a".to_owned()])).await;
+        assert!(
+            deleted_report.failures.is_empty(),
+            "known UpstreamDeleted repo is skipped by live probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_child_sets_truncated_flag_when_output_exceeds_cap() {
+        let dir = temp_workspace();
+        let empty_env = BTreeMap::new();
+        let trunc = run_child_bounded(
+            &ChildSpec::builder()
+                .program("sh")
+                .args(&["-c".to_owned(), "printf '0123456789'".to_owned()])
+                .cwd(dir.path())
+                .env(&empty_env)
+                .env_policy(EnvPolicy::InheritOverlay)
+                .max_output_bytes(4)
+                .build(),
+        )
+        .await
+        .expect("bounded child runs");
+        assert!(
+            trunc.truncated,
+            "truncated flag set when output exceeds cap"
+        );
+    }
+}

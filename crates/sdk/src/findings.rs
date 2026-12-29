@@ -1,6 +1,6 @@
 //! Pure workspace and mirror integrity checks returning typed findings.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bok::EnumStr;
 use serde::Serialize;
@@ -291,6 +291,20 @@ pub fn check_pre_push_freshness(
     lock: &CatalogLock,
     live_branches: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Vec<CatalogFinding> {
+    check_pre_push_freshness_with_cached(catalog, lock, live_branches, &BTreeSet::new())
+}
+
+/// Compares locked mirror branch tips against live or cached upstream tips.
+///
+/// Missing branches are reported as deleted only when the repo's tips came
+/// from a live probe (not listed in `cached_keys`).
+#[must_use]
+pub fn check_pre_push_freshness_with_cached(
+    catalog: &ResolvedCatalog,
+    lock: &CatalogLock,
+    live_branches: &BTreeMap<String, BTreeMap<String, String>>,
+    cached_keys: &BTreeSet<String>,
+) -> Vec<CatalogFinding> {
     let mut findings = Vec::new();
     for key in catalog.repos.keys() {
         let Some(locked) = lock.repos.get(key) else {
@@ -299,16 +313,27 @@ pub fn check_pre_push_freshness(
         let Some(live) = live_branches.get(key) else {
             continue;
         };
-        for (branch, upstream_oid) in live {
-            if let Some(mirror_oid) = locked.branches.get(branch)
-                && mirror_oid != upstream_oid
-            {
-                findings.push(CatalogFinding::MirrorBehind {
-                    repo_key: key.clone(),
-                    branch: branch.clone(),
-                    mirror_oid: mirror_oid.clone(),
-                    upstream_oid: upstream_oid.clone(),
-                });
+        let is_cached = cached_keys.contains(key);
+        for (branch, mirror_oid) in &locked.branches {
+            match live.get(branch) {
+                Some(upstream_oid) if upstream_oid != mirror_oid => {
+                    findings.push(CatalogFinding::MirrorBehind {
+                        repo_key: key.clone(),
+                        branch: branch.clone(),
+                        mirror_oid: mirror_oid.clone(),
+                        upstream_oid: upstream_oid.clone(),
+                    });
+                }
+                Some(_) => {}
+                None if is_cached => {}
+                None => {
+                    findings.push(CatalogFinding::MirrorBehind {
+                        repo_key: key.clone(),
+                        branch: branch.clone(),
+                        mirror_oid: mirror_oid.clone(),
+                        upstream_oid: "<deleted>".to_owned(),
+                    });
+                }
             }
         }
     }

@@ -1,0 +1,3 @@
+[submodule "bad_a"]
+	path = repos/old_bad_a
+	url = https://github.com/acme/old-bad-a.git

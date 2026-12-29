@@ -267,6 +267,63 @@ pub(crate) fn mutate_gitmodules_for_drift(root: &Path) {
     .expect("writes drifted gitmodules");
 }
 
+#[cfg(unix)]
+#[expect(clippy::expect_used, reason = "integration test helper")]
+pub(crate) fn stage_probe_failure_workspace() -> TempDir {
+    use std::collections::BTreeMap;
+
+    use soro_sdk::core::{CatalogLock, LockedReleases, LockedRepo, LockedTags, RepoLockStatus};
+
+    let suite = stage_sync_workspace_fixture();
+    let origin = suite.path().join("origin/alpha.git");
+    let origin_str = origin.to_str().expect("utf8 origin");
+    let _ = run_soro(suite.path(), &["sync", "--no-hooks"]);
+
+    let secret_url = "http://user:supersecret@127.0.0.1:1/alpha.git";
+    let missing_url = suite.path().join("absent.git");
+    let missing_str = missing_url.to_str().expect("utf8 missing");
+    let catalog = [
+        "schema: 1",
+        "catalog:",
+        "  dir: repos",
+        "  checkout: clone",
+        "repos:",
+        "  alpha:",
+        &format!("    upstream: {secret_url}"),
+        "    pin: main",
+        "  missing:",
+        &format!("    upstream: {missing_str}"),
+        "    pin: main",
+        "",
+    ]
+    .join("\n");
+    fs::write(suite.path().join("catalog.yaml"), catalog).expect("writes probe failure catalog");
+    let mut lock = CatalogLock::default();
+    for (key, url) in [("alpha", secret_url), ("missing", missing_str)] {
+        lock.repos.insert(
+            key.to_owned(),
+            LockedRepo {
+                repo_id: None,
+                upstream: url.to_owned(),
+                default_branch: None,
+                checkout_rev: None,
+                branches: BTreeMap::from([(
+                    "main".to_owned(),
+                    "0000000000000000000000000000000000000000".to_owned(),
+                )]),
+                tags: LockedTags::default(),
+                releases: LockedReleases::default(),
+                provisioned: None,
+                status: RepoLockStatus::Active,
+            },
+        );
+    }
+    let _ = origin_str;
+    let rendered = lock.to_toml_string().expect("renders probe failure lock");
+    fs::write(suite.path().join("catalog.lock"), rendered).expect("writes probe failure lock");
+    suite
+}
+
 #[rstest_fixture]
 pub(crate) fn snap_settings() -> SettingsBindDropGuard {
     let mut settings = Settings::clone_current();

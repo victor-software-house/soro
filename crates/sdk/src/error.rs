@@ -77,6 +77,12 @@ pub enum SdkError {
         /// Short parse failure detail.
         reason: String,
     },
+    /// One or more repositories failed during `sync_catalog`.
+    #[error("sync failed for {} item(s): {}", failures.len(), failures.join("; "))]
+    SyncPartialFailure {
+        /// Deterministic per-repo (and optional persistence) failure messages.
+        failures: Vec<String>,
+    },
     /// Local file read or write failed.
     #[error("io error at {}: {source}", path.display())]
     Io {
@@ -114,6 +120,7 @@ impl SdkError {
                 stderr: _,
             } => "soro.sdk.child_timeout",
             Self::ForkctlParse { reason: _ } => "soro.sdk.forkctl_parse",
+            Self::SyncPartialFailure { failures: _ } => "soro.sdk.sync_partial_failure",
             Self::Io { path: _, source: _ } => "soro.sdk.io",
         }
     }

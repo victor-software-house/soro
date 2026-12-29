@@ -105,6 +105,16 @@ pub struct ChildOutput {
     pub stderr: String,
 }
 
+/// Captured child process output paired with truncation status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct BoundedChildOutput {
+    /// Captured exit code, stdout, and stderr.
+    pub output: ChildOutput,
+    /// True when stdout or stderr exceeded `max_output_bytes` and was capped.
+    pub truncated: bool,
+}
+
 /// Runs one child in its own process group and reaps it before returning.
 ///
 /// Drains stdout and stderr concurrently with byte caps. On timeout, sends
@@ -115,6 +125,17 @@ pub struct ChildOutput {
 /// Returns [`SdkError::Io`] if spawning fails, [`SdkError::ChildTimeout`] if
 /// the timeout expires, or [`SdkError::ChildFailed`] on non-zero exit status.
 pub async fn run_child(spec: &ChildSpec<'_>) -> Result<ChildOutput, SdkError> {
+    run_child_bounded(spec).await.map(|res| res.output)
+}
+
+/// Runs one child process and also reports whether captured output hit the
+/// byte cap.
+///
+/// # Errors
+///
+/// Returns [`SdkError::Io`] if spawning fails, [`SdkError::ChildTimeout`] if
+/// the timeout expires, or [`SdkError::ChildFailed`] on non-zero exit status.
+pub async fn run_child_bounded(spec: &ChildSpec<'_>) -> Result<BoundedChildOutput, SdkError> {
     let mut argv = Vec::with_capacity(spec.args.len() + 1);
     argv.push(spec.program.to_owned());
     argv.extend(spec.args.iter().cloned());
@@ -188,11 +209,11 @@ pub async fn run_child(spec: &ChildSpec<'_>) -> Result<ChildOutput, SdkError> {
     };
     pg_guard.disarm();
 
-    status_res.0.map_err(|source| SdkError::Io {
+    let stdout_truncated = status_res.0.map_err(|source| SdkError::Io {
         path: spec.cwd.to_path_buf(),
         source,
     })?;
-    status_res.1.map_err(|source| SdkError::Io {
+    let stderr_truncated = status_res.1.map_err(|source| SdkError::Io {
         path: spec.cwd.to_path_buf(),
         source,
     })?;
@@ -211,21 +232,25 @@ pub async fn run_child(spec: &ChildSpec<'_>) -> Result<ChildOutput, SdkError> {
         });
     }
 
-    Ok(ChildOutput {
-        exit_code: status.code(),
-        stdout,
-        stderr,
+    Ok(BoundedChildOutput {
+        output: ChildOutput {
+            exit_code: status.code(),
+            stdout,
+            stderr,
+        },
+        truncated: stdout_truncated || stderr_truncated,
     })
 }
 
-async fn read_bounded_into<R>(pipe: Option<R>, cap: usize, out: &mut Vec<u8>) -> io::Result<()>
+async fn read_bounded_into<R>(pipe: Option<R>, cap: usize, out: &mut Vec<u8>) -> io::Result<bool>
 where
     R: AsyncRead + Unpin,
 {
     let Some(mut reader) = pipe else {
-        return Ok(());
+        return Ok(false);
     };
     let mut chunk = vec![0_u8; 4096];
+    let mut truncated = false;
     loop {
         let n = reader.read(&mut chunk).await?;
         if n == 0 {
@@ -237,9 +262,14 @@ where
             if let Some(slice) = chunk.get(..take) {
                 out.extend_from_slice(slice);
             }
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
         }
     }
-    Ok(())
+    Ok(truncated)
 }
 
 async fn terminate_process_group(child: &mut Child, pgid: Option<u32>) {
