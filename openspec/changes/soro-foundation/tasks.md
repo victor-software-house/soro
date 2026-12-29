@@ -2,10 +2,12 @@
 
 ## Phase 0: Workspace, Release Config, and Specs
 
-- [ ] 0.1 Land foundation specs, research, and design in the first pull request.
+- [x] 0.1 Land foundation specs, research, and design in the first pull request.
   Verify: `mise run verify:static`, `openspec validate --all --strict`, and CI `Verify` plus `Template` pass.
-- [ ] 0.2 Scaffold all six crates (`soro-core`, `soro-git`, `soro-forge`, `soro-daemon`, `soro-sdk`, `soro`) with `cargo-deny` `wrappers` bans and feature sets.
+  Evidence (2026-12-29 UTC): merged via [PR 1][soro#1] at [fda865d][commit-fda865d]. [CI][run-52466468269], [PR verify][run-52466290163], and [Template][run-52466290174] passed with zero open review threads.
+- [x] 0.2 Scaffold all six crates (`soro-core`, `soro-git`, `soro-forge`, `soro-daemon`, `soro-sdk`, `soro`) with `cargo-deny` `wrappers` bans and feature sets.
   Verify: `mise run verify:static`, `mise run lint:patterns`, and CI `verify:features` pass across every crate.
+  Evidence (2026-12-29 UTC): merged via [PR 2][soro#2] at [016a48b][commit-016a48b]. [CI][run-52470051101], [PR verify][run-52469409316] (`verify:features` and `verify:coverage`), and [Template][run-52469409292] passed cleanly.
 
 ## Phase 1: `soro-core` (Manifest, Lockfile, and Planner)
 
@@ -54,5 +56,15 @@
   Verify: Catalog check, dry-run sync, and task fan-out pass with no regressions.
 
 [bok]: https://github.com/victor-software-house/bok
+[commit-016a48b]: https://github.com/victor-software-house/soro/commit/016a48be2570d0aa16795a9dff41bf93a926eb5e
+[commit-fda865d]: https://github.com/victor-software-house/soro/commit/fda865df88722d02f4f5c66d03c70a98af021454
 [ctl-core]: https://github.com/victor-software-house/ctl-core
+[run-52466290163]: https://github.com/victor-software-house/soro/actions/runs/52466290163
+[run-52466290174]: https://github.com/victor-software-house/soro/actions/runs/52466290174
+[run-52466468269]: https://github.com/victor-software-house/soro/actions/runs/52466468269
+[run-52469409292]: https://github.com/victor-software-house/soro/actions/runs/52469409292
+[run-52469409316]: https://github.com/victor-software-house/soro/actions/runs/52469409316
+[run-52470051101]: https://github.com/victor-software-house/soro/actions/runs/52470051101
+[soro#1]: https://github.com/victor-software-house/soro/pull/1
+[soro#2]: https://github.com/victor-software-house/soro/pull/2
 [unixd]: https://github.com/victor-software-house/unixd

@@ -1,0 +1,8 @@
+schema: 1
+imports:
+  - groups/core/catalog.toml
+repos:
+  alpha-cli:
+    upstream: https://github.com/acme/alpha-cli.git
+    group: alpha
+    tags: [cli]

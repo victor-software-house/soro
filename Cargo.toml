@@ -19,6 +19,7 @@ readme = "README.md"
 
 [workspace.dependencies]
 anyhow = { version = "1.0.105", default-features = false, features = ["std"] }
+blake3 = { version = "1.8.9", default-features = false, features = ["std"] }
 bok = { version = "0.0.5", default-features = false }
 clap = { version = "4.6.10", default-features = false, features = [
   "std",
@@ -27,9 +28,14 @@ clap = { version = "4.6.10", default-features = false, features = [
   "error-context",
 ] }
 ctl-core = { version = "=0.9.0-rc.26", default-features = false }
+ctl-fixture = { version = "=0.9.0-rc.26", default-features = false }
 ctl-forge = { version = "=0.9.0-rc.26", default-features = false }
 ctl-git = { version = "=0.9.0-rc.26", default-features = false }
+ctl-input = { version = "=0.9.0-rc.26", default-features = false }
+globset = { version = "0.4.22", default-features = false }
+insta = { version = "=1.49.0", default-features = false }
 mimalloc = { version = "0.1.52", default-features = false }
+rstest = { version = "0.29.1", default-features = false }
 serde = { version = "1.0.230", default-features = false, features = [
   "derive",
   "std",
@@ -41,6 +47,11 @@ soro-git = { path = "crates/git", version = "=0.0.0", default-features = false }
 soro-sdk = { path = "crates/sdk", version = "=0.0.0", default-features = false }
 thiserror = { version = "2.0.24", default-features = false, features = [
   "std",
+] }
+toml = { version = "1.2.3", default-features = false, features = [
+  "display",
+  "parse",
+  "serde",
 ] }
 unixd = { version = "0.1.0-rc.3", default-features = false }
 

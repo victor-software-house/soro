@@ -1,0 +1,18 @@
+---
+source: crates/core/tests/it/lock_and_plan.rs
+expression: plan
+---
+repo_key: demo
+next_status: active
+actions:
+  - action: force-update
+    ref_name: refs/heads/main
+    old_oid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    new_oid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  - action: prune-ref
+    ref_name: refs/heads/stale
+    old_oid: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+  - action: force-update
+    ref_name: refs/tags/v1
+    old_oid: cccccccccccccccccccccccccccccccccccccccc
+    new_oid: dddddddddddddddddddddddddddddddddddddddd

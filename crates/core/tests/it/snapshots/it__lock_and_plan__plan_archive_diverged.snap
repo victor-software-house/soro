@@ -1,0 +1,12 @@
+---
+source: crates/core/tests/it/lock_and_plan.rs
+expression: first_plan
+---
+repo_key: demo
+next_status: diverged
+actions:
+  - action: archive-diverged
+    ref_name: refs/heads/main
+    archive_ref: refs/heads/diverged/main/20261229-010203
+    upstream_oid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    mirror_oid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

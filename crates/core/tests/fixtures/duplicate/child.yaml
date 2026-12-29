@@ -1,0 +1,4 @@
+schema: 1
+repos:
+  demo:
+    upstream: https://github.com/acme/other-demo.git

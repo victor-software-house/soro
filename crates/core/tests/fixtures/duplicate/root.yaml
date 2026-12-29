@@ -1,0 +1,6 @@
+schema: 1
+imports:
+  - child.yaml
+repos:
+  demo:
+    upstream: https://github.com/acme/demo.git

@@ -1,0 +1,29 @@
+---
+source: crates/core/tests/it/lock_and_plan.rs
+expression: serialized
+---
+schema = 1
+
+[repos.demo]
+repo_id = 42
+upstream = "https://github.com/acme/demo.git"
+default_branch = "main"
+checkout_rev = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+status = "active"
+
+[repos.demo.branches]
+main = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+[repos.demo.tags.summary]
+count = 2
+digest = "2e1aaf8e0f2f80dc560e31f6f76e7ec11fbcb9375fa4c01481eb53fe06e88e3a"
+
+[repos.demo.releases.summary]
+count = 1
+latest_tag = "v1.1.0"
+digest = "854d0d1e29149ee118a335b32c10eadac7a3efa9c1c92d2fdd07a3a8a63edf57"
+
+[repos.demo.provisioned]
+mirror_repo = "acme-mirrors/demo"
+custom_properties_hash = "4310c71cb0144d9e402a2f908cade0c972f46bdb4ddd9117f3311231bdfa280e"
+actions_disabled = true

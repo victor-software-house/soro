@@ -1,0 +1,11 @@
+schema: 1
+imports:
+  - workspaces/alpha/catalog.yaml
+mirror:
+  org: acme-mirrors
+  name_pattern: "{group}.{name}"
+repos:
+  root-tool:
+    upstream: https://github.com/acme/root-tool.git
+    group: root
+    tags: [tooling]

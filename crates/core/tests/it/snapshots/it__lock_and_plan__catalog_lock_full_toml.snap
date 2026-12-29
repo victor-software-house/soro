@@ -1,0 +1,30 @@
+---
+source: crates/core/tests/it/lock_and_plan.rs
+expression: full_toml
+---
+schema = 1
+
+[repos.demo]
+repo_id = 42
+upstream = "https://github.com/acme/demo.git"
+default_branch = "main"
+checkout_rev = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+status = "active"
+
+[repos.demo.branches]
+main = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+[repos.demo.tags.full]
+"v1.0.0" = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+"v1.1.0" = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+[repos.demo.releases.full."v1.1.0"]
+name = "Release 1.1.0"
+
+[repos.demo.releases.full."v1.1.0".assets]
+"demo-linux.tar.gz" = "1024"
+
+[repos.demo.provisioned]
+mirror_repo = "acme-mirrors/demo"
+custom_properties_hash = "4310c71cb0144d9e402a2f908cade0c972f46bdb4ddd9117f3311231bdfa280e"
+actions_disabled = true
