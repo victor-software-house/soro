@@ -10,9 +10,10 @@ use soro_git::{
     parse_gitmodules, prepare_checkout, render_gitmodules,
 };
 
+#[cfg(unix)]
+use crate::common::{make_executable, make_non_executable, make_symlink, run_git};
 use crate::common::{
-    make_executable, make_non_executable, make_symlink, remove_test_dir, remove_test_file, run_git,
-    temp_workspace, write_commit, write_test_file,
+    remove_test_dir, remove_test_file, temp_workspace, write_commit, write_test_file,
 };
 
 #[rstest]

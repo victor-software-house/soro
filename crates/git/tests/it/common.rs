@@ -1,6 +1,8 @@
 //! Shared temp dir and Git commit helpers for `soro-git` tests.
 
-use std::{fs, path::Path, process::Command};
+#[cfg(unix)]
+use std::process::Command;
+use std::{fs, path::Path};
 
 use ctl_fixture::fixture;
 use soro_git::gix::{
@@ -11,6 +13,7 @@ use soro_git::gix::{
 };
 use tempfile::{TempDir, tempdir};
 
+#[cfg(unix)]
 #[expect(clippy::expect_used, reason = "integration test helper")]
 pub(crate) fn run_git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")

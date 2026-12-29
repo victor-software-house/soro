@@ -48,6 +48,7 @@ enum EntryTarget {
 enum TextPolicy {
     Binary,
     NormalizeCrlf,
+    Unspecified,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +73,7 @@ struct IgnoreRule {
 struct AttrRule {
     matcher: GlobMatcher,
     text: Option<TextPolicy>,
+    eol: Option<bool>,
     filter: Option<bool>,
 }
 
@@ -611,7 +613,7 @@ fn append_attr_rules(text: &str, base_dir: &Path, out: &mut Vec<AttrRule>) {
         let Some(pattern) = parts.next() else {
             continue;
         };
-        let Some((text, filter)) = parse_attr_updates(parts) else {
+        let Some((text, eol, filter)) = parse_attr_updates(parts) else {
             continue;
         };
         let patterns = expand_ignore_patterns(&base_prefix, pattern);
@@ -621,6 +623,7 @@ fn append_attr_rules(text: &str, base_dir: &Path, out: &mut Vec<AttrRule>) {
         out.push(AttrRule {
             matcher,
             text,
+            eol,
             filter,
         });
     }
@@ -628,15 +631,17 @@ fn append_attr_rules(text: &str, base_dir: &Path, out: &mut Vec<AttrRule>) {
 
 fn parse_attr_updates<'a>(
     tokens: impl Iterator<Item = &'a str>,
-) -> Option<(Option<TextPolicy>, Option<bool>)> {
+) -> Option<(Option<TextPolicy>, Option<bool>, Option<bool>)> {
     let mut text = None;
+    let mut eol = None;
     let mut filter = None;
     for token in tokens {
         match token {
             "binary" | "-text" => text = Some(TextPolicy::Binary),
-            "text" | "text=auto" | "eol=crlf" | "eol=lf" => {
-                text = Some(TextPolicy::NormalizeCrlf);
-            }
+            "!text" => text = Some(TextPolicy::Unspecified),
+            "text" | "text=auto" => text = Some(TextPolicy::NormalizeCrlf),
+            "eol=crlf" | "eol=lf" => eol = Some(true),
+            "-eol" | "!eol" => eol = Some(false),
             "-filter" | "!filter" => filter = Some(false),
             other if other.starts_with("filter=") && other.len() > "filter=".len() => {
                 filter = Some(true);
@@ -644,7 +649,7 @@ fn parse_attr_updates<'a>(
             _ => {}
         }
     }
-    (text.is_some() || filter.is_some()).then_some((text, filter))
+    (text.is_some() || eol.is_some() || filter.is_some()).then_some((text, eol, filter))
 }
 
 fn resolve_attr_policy(
@@ -653,12 +658,16 @@ fn resolve_attr_policy(
     rel: &Path,
 ) -> Option<AttrPolicy> {
     let normalized = rel.to_string_lossy().replace('\\', "/");
-    let mut text = None;
+    let mut text = TextPolicy::Unspecified;
+    let mut eol = false;
     let mut filter = false;
     for rule in rules.iter().chain(info_rules.iter()) {
         if rule.matcher.is_match(&normalized) {
             if let Some(updated_text) = rule.text {
-                text = Some(updated_text);
+                text = updated_text;
+            }
+            if let Some(updated_eol) = rule.eol {
+                eol = updated_eol;
             }
             if let Some(updated_filter) = rule.filter {
                 filter = updated_filter;
@@ -668,10 +677,11 @@ fn resolve_attr_policy(
     if filter {
         Some(AttrPolicy::ExternalFilter)
     } else {
-        text.map(|policy| match policy {
-            TextPolicy::Binary => AttrPolicy::Binary,
-            TextPolicy::NormalizeCrlf => AttrPolicy::NormalizeCrlf,
-        })
+        match text {
+            TextPolicy::Binary => Some(AttrPolicy::Binary),
+            TextPolicy::NormalizeCrlf => Some(AttrPolicy::NormalizeCrlf),
+            TextPolicy::Unspecified => eol.then_some(AttrPolicy::NormalizeCrlf),
+        }
     }
 }
 

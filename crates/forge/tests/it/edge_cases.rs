@@ -368,4 +368,176 @@ mod github_edge_cases {
         .expect("enable actions with empty properties succeeds");
         assert!(!prov.properties_patched, "empty properties skips PATCH");
     }
+
+    fn simple_target(key: &str, repo: &str) -> GitHubProbeTarget {
+        GitHubProbeTarget::builder()
+            .repo_key(key.to_owned())
+            .owner("acme".to_owned())
+            .repo(repo.to_owned())
+            .branch_patterns(vec!["*".to_owned()])
+            .tag_patterns(vec!["*".to_owned()])
+            .asset_patterns(vec!["*".to_owned()])
+            .build()
+    }
+
+    #[tokio::test]
+    async fn graphql_probe_covers_decode_errors_and_deleted_fallbacks() {
+        let server = MockServer::start().await;
+        let (client, _) = test_client(&server, "");
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("bad-json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{not-json"))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            probe_github_batch(&client, &[simple_target("j", "bad-json")], 1)
+                .await
+                .expect_err("bad json fails")
+                .code(),
+            "soro.forge.github",
+            "bad json code"
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("no-data"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            probe_github_batch(&client, &[simple_target("nodata", "no-data")], 1)
+                .await
+                .expect_err("missing data fails")
+                .code(),
+            "soro.forge.github",
+            "missing data code"
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("gone-untracked"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "data": { "r0": null } })),
+            )
+            .mount(&server)
+            .await;
+        let gone_map = probe_github_batch(&client, &[simple_target("g", "gone-untracked")], 1)
+            .await
+            .expect("missing node without id maps to Deleted");
+        assert!(
+            matches!(gone_map["g"], UpstreamProbe::Deleted { url: _ }),
+            "untracked missing repo is Deleted"
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("bad-slug-node"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": { "r0": { "databaseId": 1, "nameWithOwner": "noslash" } }
+            })))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            probe_github_batch(&client, &[simple_target("s", "bad-slug-node")], 1)
+                .await
+                .expect_err("bad nameWithOwner fails")
+                .code(),
+            "soro.forge.invalid_slug",
+            "bad slug code"
+        );
+    }
+
+    #[tokio::test]
+    async fn graphql_probe_covers_tag_pagination_and_rename_follow_edge_cases() {
+        let server = MockServer::start().await;
+        let (client, _) = test_client(&server, "");
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("paged-tags"))
+            .and(body_string_contains("r0:"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "r0": {
+                        "databaseId": 42,
+                        "nameWithOwner": "acme/paged-tags",
+                        "defaultBranchRef": { "name": "main" },
+                        "branches": { "nodes": [], "pageInfo": { "hasNextPage": false, "endCursor": null } },
+                        "tags": {
+                            "nodes": [{ "name": "v1", "target": { "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } }],
+                            "pageInfo": { "hasNextPage": true, "endCursor": "tag-p2" }
+                        },
+                        "releases": {
+                            "nodes": [{
+                                "tagName": "v1",
+                                "releaseAssets": { "nodes": [], "pageInfo": { "hasNextPage": true, "endCursor": null } }
+                            }]
+                        }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("tag-p2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "repository": {
+                        "refs": {
+                            "nodes": [{ "name": "v2", "target": { "oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }],
+                            "pageInfo": { "hasNextPage": false, "endCursor": null }
+                        }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        assert_eq!(
+            probe_github_batch(&client, &[simple_target("tags", "paged-tags")], 1)
+                .await
+                .expect_err("missing asset endCursor fails after tag pagination")
+                .code(),
+            "soro.forge.github",
+            "missing asset cursor code"
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("vanished-old"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "data": { "r0": null } })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repositories/909"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": 909,
+                "full_name": "acme/vanished-new"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("vanished-new"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "data": { "r0": null } })),
+            )
+            .mount(&server)
+            .await;
+        let mut t_vanished = simple_target("v", "vanished-old");
+        t_vanished.locked_repo_id = Some(909);
+        let vanished = probe_github_batch(&client, &[t_vanished], 1)
+            .await
+            .expect("null rename follow-up maps to Deleted");
+        assert!(
+            matches!(vanished["v"], UpstreamProbe::Deleted { url: _ }),
+            "vanished rename yields Deleted"
+        );
+    }
 }
