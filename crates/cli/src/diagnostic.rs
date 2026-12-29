@@ -21,19 +21,20 @@ pub enum CliDiagnostic {
         /// Short error detail.
         detail: String,
     },
-    /// SDK call failed.
-    #[error("{source}")]
-    #[diagnostic(
-        code = "soro.sdk.error",
-        severity = error,
-        exit_code = 1,
-        title { "soro operation failed: " #(source) },
-    )]
-    Sdk {
-        /// Cause from `soro-sdk`.
-        #[from]
-        source: SdkError,
-    },
+    /// SDK call failed with its domain error code preserved.
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Sdk(DiagnosticError),
+}
+
+impl From<SdkError> for CliDiagnostic {
+    fn from(err: SdkError) -> Self {
+        let diag = Diagnostic::builder()
+            .code(err.code())
+            .title(err.to_string())
+            .build();
+        Self::Sdk(DiagnosticError::from(diag))
+    }
 }
 
 impl CliDiagnostic {

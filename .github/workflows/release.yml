@@ -4,8 +4,6 @@ name: Release
 # Signs packslip.sigstore.json, publishes crates via OIDC, and updates the
 # Version PR.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:

@@ -19,7 +19,7 @@ impl DaemonError {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
-            Self::Unavailable { .. } => "soro.daemon.unavailable",
+            Self::Unavailable { reason: _ } => "soro.daemon.unavailable",
         }
     }
 }

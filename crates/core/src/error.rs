@@ -21,7 +21,7 @@ impl CoreError {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
-            Self::InvalidManifest { .. } => "soro.core.invalid_manifest",
+            Self::InvalidManifest { path: _, reason: _ } => "soro.core.invalid_manifest",
         }
     }
 }

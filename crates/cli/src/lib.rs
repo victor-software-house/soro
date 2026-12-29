@@ -58,22 +58,24 @@ fn execute(cli: Cli) -> Result<Report> {
 
 #[cfg(test)]
 mod tests {
-    use clap::CommandFactory as _;
-    use ctl_core::{diagnostic::IntoDiagnostic as _, parser};
+    use clap::{CommandFactory as _, Parser as _};
+    use ctl_core::{diagnostic::IntoDiagnostic as _, parser, prelude::Present as _};
     use soro_sdk::{SdkError, core::CoreError};
 
-    use super::build_app;
+    use super::{build_app, execute};
     use crate::{cli::Cli, diagnostic::CliDiagnostic};
 
     #[test]
-    fn cli_debug_assert_and_catalog() {
+    fn cli_contract_and_completion_execution() {
         parser::verify::<Cli>();
         let _ = Cli::command();
-        let catalog = build_app().catalog();
-        assert_eq!(catalog.name, "soro", "catalog carries binary name");
-        build_app()
-            .verify_skill()
-            .expect("soro SkillDoc passes contract");
+        let app = build_app();
+        assert_eq!(app.catalog().name, "soro", "catalog carries binary name");
+        app.verify_skill().expect("soro SkillDoc passes contract");
+
+        let cli = Cli::try_parse_from(["soro", "completion", "zsh"]).expect("valid argv");
+        let report = execute(cli).expect("completion succeeds");
+        assert!(!report.present().is_empty(), "completion renders document");
     }
 
     #[test]
@@ -87,8 +89,8 @@ mod tests {
         }));
         assert_eq!(
             sdk.into_diagnostic().code(),
-            "soro.sdk.error",
-            "sdk diagnostic code"
+            "soro.core.invalid_manifest",
+            "sdk diagnostic forwards domain code"
         );
         let err = CliDiagnostic::runtime("boom".to_owned()).into_anyhow();
         assert!(!err.to_string().is_empty(), "anyhow wrapper formats detail");

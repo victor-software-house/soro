@@ -26,6 +26,10 @@ mod tests {
     use soro_core::CoreError;
     #[cfg(feature = "daemon")]
     use soro_daemon::DaemonError;
+    #[cfg(feature = "forge")]
+    use soro_forge::{AuthError, ForgeError};
+    #[cfg(feature = "git")]
+    use soro_git::{GitError, parse_slug};
 
     use super::SdkError;
 
@@ -37,6 +41,16 @@ mod tests {
         });
         assert_eq!(core_err.code(), "soro.core.invalid_manifest", "core code");
 
+        #[cfg(feature = "git")]
+        {
+            let git_err = SdkError::from(GitError::from(parse_slug("bad").expect_err("bad slug")));
+            assert_eq!(git_err.code(), "soro.git.remote", "git code");
+        }
+        #[cfg(feature = "forge")]
+        {
+            let forge_err = SdkError::from(ForgeError::from(AuthError::InvalidHeader));
+            assert_eq!(forge_err.code(), "soro.forge.auth", "forge code");
+        }
         #[cfg(feature = "daemon")]
         {
             let daemon_err = SdkError::from(DaemonError::Unavailable {

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 #MISE description="Build each workspace crate and feature set with no warnings"
+#MISE env={CARGO_TARGET_DIR = "target/features"}
 set -euo pipefail
 
 run_check() {
   local pkg="$1"
   shift
   echo "checking $pkg $*"
-  RUSTFLAGS="-D warnings" cargo check --locked -p "$pkg" "$@"
+  RUSTFLAGS="-D warnings" cargo check --locked --all-targets -p "$pkg" "$@"
 }
 
 run_check soro-core --no-default-features
