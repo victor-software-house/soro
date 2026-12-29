@@ -27,5 +27,7 @@ pub use crate::{
     provision::{
         MirrorSetupRequest, ProvisionOutcome, RulesetAudit, audit_mirror_rulesets, provision_mirror,
     },
-    releases::{ReleaseSyncOutcome, ReleaseSyncRequest, SourceReleaseAsset, sync_release},
+    releases::{
+        ReleaseMakeLatest, ReleaseSyncOutcome, ReleaseSyncRequest, SourceReleaseAsset, sync_release,
+    },
 };

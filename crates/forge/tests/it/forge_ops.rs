@@ -61,12 +61,12 @@ mod github_tests {
     };
     use soro_forge::{
         AllowedHosts, DEFAULT_PROBE_CHUNK_SIZE, GitHubClient, GitHubConfig, GitHubProbeTarget,
-        MirrorSetupRequest, ReleaseSyncRequest, SourceReleaseAsset, Token, TokenResolver,
-        audit_mirror_rulesets, probe_github_batch, provision_mirror, sync_release,
+        MirrorSetupRequest, ReleaseMakeLatest, ReleaseSyncRequest, SourceReleaseAsset, Token,
+        TokenResolver, audit_mirror_rulesets, probe_github_batch, provision_mirror, sync_release,
     };
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
-        matchers::{body_string_contains, method, path, query_param},
+        matchers::{body_string_contains, header_exists, method, path, query_param},
     };
 
     fn sha(ch: char) -> String {
@@ -106,12 +106,14 @@ mod github_tests {
                             "nodes": [
                                 { "name": "main", "target": { "oid": main_sha } },
                                 { "name": "feature/skip", "target": { "oid": main_sha } }
-                            ]
+                            ],
+                            "pageInfo": { "hasNextPage": true, "endCursor": "cursor-page-2" }
                         },
                         "tags": {
                             "nodes": [
                                 { "name": "v1.0.0", "target": { "oid": tag_sha } }
-                            ]
+                            ],
+                            "pageInfo": { "hasNextPage": false, "endCursor": null }
                         },
                         "releases": {
                             "nodes": [
@@ -133,6 +135,24 @@ mod github_tests {
                 "errors": [
                     { "type": "NOT_FOUND", "message": "Could not resolve old-name" }
                 ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("cursor-page-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "repository": {
+                        "refs": {
+                            "nodes": [
+                                { "name": "release/2.0", "target": { "oid": main_sha } }
+                            ],
+                            "pageInfo": { "hasNextPage": false, "endCursor": null }
+                        }
+                    }
+                }
             })))
             .mount(&server)
             .await;
@@ -217,7 +237,15 @@ mod github_tests {
             } => {
                 assert_eq!(*repo_id, Some(101), "matched demo repo_id");
                 assert_eq!(branches.len(), 1, "only $default matched");
-                assert_eq!(all_branches.len(), 2, "unfiltered all_branches kept both");
+                assert_eq!(
+                    all_branches.len(),
+                    3,
+                    "paginated all_branches includes page 2 branch"
+                );
+                assert!(
+                    all_branches.contains("release/2.0"),
+                    "second page branch collected"
+                );
                 assert_eq!(releases["v1.0.0"].len(), 1, "filtered release assets");
             }
             UpstreamProbe::Deleted { url: _ } => panic!("demo should be found"),
@@ -289,8 +317,19 @@ mod github_tests {
             .mount(&server)
             .await;
 
+        Mock::given(method("GET"))
+            .and(path("/repos/acme-mirrors/demo/properties/values"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "property_name": "mirror", "value": "true" },
+                { "property_name": "stale_flag", "value": "legacy" }
+            ])))
+            .mount(&server)
+            .await;
+
         Mock::given(method("PATCH"))
             .and(path("/repos/acme-mirrors/demo/properties/values"))
+            .and(body_string_contains(r#""property_name":"stale_flag""#))
+            .and(body_string_contains(r#""value":null"#))
             .respond_with(ResponseTemplate::new(204))
             .mount(&server)
             .await;
@@ -339,10 +378,19 @@ mod github_tests {
 
         Mock::given(method("POST"))
             .and(path("/repos/acme-mirrors/demo/releases"))
+            .and(body_string_contains(r#""prerelease":true"#))
+            .and(body_string_contains(r#""make_latest":"false""#))
             .respond_with(ResponseTemplate::new(201).set_body_json(json!({
                 "id": 9001,
                 "tag_name": "v1.0.0"
             })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/downloads/demo.tar.gz"))
+            .and(header_exists("authorization"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("token leaked"))
             .mount(&server)
             .await;
 
@@ -388,6 +436,8 @@ mod github_tests {
                 .repo("demo")
                 .tag("v1.0.0")
                 .name("Release 1.0.0")
+                .prerelease()
+                .make_latest(ReleaseMakeLatest::False)
                 .create_release()
                 .allowed_hosts(&allowed)
                 .assets(&assets)
@@ -411,5 +461,64 @@ mod github_tests {
             vec!["huge.tar.gz".to_owned()],
             "oversize asset skipped"
         );
+
+        Mock::given(method("GET"))
+            .and(path("/downloads/stream-overflow.tar.gz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 2048]))
+            .mount(&server)
+            .await;
+
+        let spoofed = vec![SourceReleaseAsset {
+            name: "stream-overflow.tar.gz".to_owned(),
+            size_bytes: 16,
+            download_url: format!("{}/downloads/stream-overflow.tar.gz", server.uri()),
+        }];
+        let overflow_err = sync_release(
+            &client,
+            &ReleaseSyncRequest::builder()
+                .owner("acme-mirrors")
+                .repo("demo")
+                .tag("v1.0.0")
+                .existing_release_id(9001)
+                .allowed_hosts(&allowed)
+                .assets(&spoofed)
+                .asset_matcher(&matcher)
+                .max_asset_bytes(1024)
+                .build(),
+        )
+        .await
+        .expect_err("oversized stream must abort");
+        assert_eq!(
+            overflow_err.code(),
+            "soro.forge.asset_too_large",
+            "streaming cap returns asset_too_large"
+        );
+    }
+
+    #[tokio::test]
+    async fn omitted_graphql_alias_returns_decode_error() {
+        let server = MockServer::start().await;
+        let (client, _) = test_client(&server);
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {}
+            })))
+            .mount(&server)
+            .await;
+
+        let target = GitHubProbeTarget::builder()
+            .repo_key("missing".to_owned())
+            .owner("acme".to_owned())
+            .repo("missing".to_owned())
+            .branch_patterns(vec!["$default".to_owned()])
+            .tag_patterns(vec!["**".to_owned()])
+            .asset_patterns(vec!["*".to_owned()])
+            .build();
+        let err = probe_github_batch(&client, &[target], DEFAULT_PROBE_CHUNK_SIZE)
+            .await
+            .expect_err("omitted alias must fail");
+        assert_eq!(err.code(), "soro.forge.github", "omitted alias code");
     }
 }

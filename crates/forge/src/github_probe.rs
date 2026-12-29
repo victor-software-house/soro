@@ -1,20 +1,26 @@
 //! GitHub GraphQL batch probes with repo ID rename and delete checks.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
-};
+mod wire;
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use bok::Builder;
 use ctl_forge::github::{GitHubClient, GitHubError};
 use reqwest::header::CONTENT_TYPE;
-use serde::Deserialize;
 use soro_core::{GlobMatcher, UpstreamProbe};
 
-use crate::error::ForgeError;
+use crate::{
+    error::ForgeError,
+    github_probe::wire::{
+        GraphQlBatchEnvelope, GraphQlErrorEntry, GraphQlRefConnection, GraphQlRefPageEnvelope,
+        GraphQlRepoNode, RepoByIdResponse, build_batch_query, build_refs_page_query,
+    },
+};
 
 /// Default count of repos checked in one GraphQL batch call.
 pub const DEFAULT_PROBE_CHUNK_SIZE: usize = 20;
+
+const MAX_REF_PAGES: usize = 200;
 
 /// One repo to check in a GitHub GraphQL batch query.
 #[derive(Debug, Clone, Builder)]
@@ -40,6 +46,7 @@ pub struct GitHubProbeTarget {
 
 /// Checks `targets` in GraphQL batches and verifies each repo's numeric ID.
 ///
+/// Paginates all branches and tags when a repo has more than 100 refs.
 /// When a locked `repo_id` is absent at its old slug, checks
 /// `GET /repositories/{repo_id}` to follow renames or report deletion.
 ///
@@ -56,11 +63,16 @@ pub async fn probe_github_batch(
     let mut results = BTreeMap::new();
 
     for chunk in targets.chunks(chunk_len) {
-        let data = execute_chunk(client, chunk).await?;
+        let mut data = execute_chunk(client, chunk).await?;
         for (idx, target) in chunk.iter().enumerate() {
             let alias = format!("r{idx}");
-            let node = data.get(&alias).and_then(Option::as_ref);
-            let probe = resolve_target_probe(client, target, node).await?;
+            let Some(node_opt) = data.remove(&alias) else {
+                return Err(ForgeError::GitHub(GitHubError::Decode {
+                    operation: "probe_github_batch",
+                    message: format!("GraphQL response omitted alias `{alias}`"),
+                }));
+            };
+            let probe = resolve_target_probe(client, target, node_opt).await?;
             results.insert(target.repo_key.clone(), probe);
         }
     }
@@ -73,6 +85,30 @@ async fn execute_chunk(
     chunk: &[GitHubProbeTarget],
 ) -> Result<BTreeMap<String, Option<GraphQlRepoNode>>, ForgeError> {
     let query = build_batch_query(chunk)?;
+    let bytes = send_graphql_query(client, "probe_github_batch", &query).await?;
+    let envelope: GraphQlBatchEnvelope = serde_json::from_slice(&bytes).map_err(|err| {
+        ForgeError::GitHub(GitHubError::Decode {
+            operation: "probe_github_batch",
+            message: err.to_string(),
+        })
+    })?;
+
+    check_graphql_errors("probe_github_batch", &envelope.errors)?;
+
+    let Some(repos) = envelope.repos else {
+        return Err(ForgeError::GitHub(GitHubError::Decode {
+            operation: "probe_github_batch",
+            message: "GraphQL response omitted `data` object".to_owned(),
+        }));
+    };
+    Ok(repos)
+}
+
+async fn send_graphql_query(
+    client: &GitHubClient,
+    operation: &'static str,
+    query: &str,
+) -> Result<Vec<u8>, ForgeError> {
     let payload = serde_json::json!({ "query": query });
     let response = client
         .http_client()
@@ -83,48 +119,43 @@ async fn execute_chunk(
         .await
         .map_err(|source| {
             ForgeError::GitHub(GitHubError::Transport {
-                operation: "probe_github_batch",
+                operation,
                 source: source.without_url(),
             })
         })?;
-    let bytes = client
-        .read_response_bytes("probe_github_batch", response)
-        .await?;
-    let envelope: GraphQlBatchEnvelope = serde_json::from_slice(&bytes).map_err(|err| {
-        ForgeError::GitHub(GitHubError::Decode {
-            operation: "probe_github_batch",
-            message: err.to_string(),
-        })
-    })?;
+    Ok(client.read_response_bytes(operation, response).await?)
+}
 
-    let fatal_errors: Vec<&GraphQlErrorEntry> = envelope
-        .errors
+fn check_graphql_errors(
+    operation: &'static str,
+    errors: &[GraphQlErrorEntry],
+) -> Result<(), ForgeError> {
+    let fatal_errors: Vec<&GraphQlErrorEntry> = errors
         .iter()
         .filter(|err| err.category.as_deref() != Some("NOT_FOUND"))
         .collect();
-    if !fatal_errors.is_empty() {
-        let rate_limited = fatal_errors
-            .iter()
-            .any(|err| err.category.as_deref() == Some("RATE_LIMITED"));
-        let joined = fatal_errors
-            .iter()
-            .filter_map(|err| err.message.as_deref())
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(ForgeError::GitHub(GitHubError::GraphQl {
-            operation: "probe_github_batch",
-            rate_limited,
-            message: joined,
-        }));
+    if fatal_errors.is_empty() {
+        return Ok(());
     }
-
-    Ok(envelope.repos.unwrap_or_default())
+    let rate_limited = fatal_errors
+        .iter()
+        .any(|err| err.category.as_deref() == Some("RATE_LIMITED"));
+    let joined = fatal_errors
+        .iter()
+        .filter_map(|err| err.message.as_deref())
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(ForgeError::GitHub(GitHubError::GraphQl {
+        operation,
+        rate_limited,
+        message: joined,
+    }))
 }
 
 async fn resolve_target_probe(
     client: &GitHubClient,
     target: &GitHubProbeTarget,
-    node: Option<&GraphQlRepoNode>,
+    node: Option<GraphQlRepoNode>,
 ) -> Result<UpstreamProbe, ForgeError> {
     let fallback_url = format!(
         "https://{}/{}/{}.git",
@@ -133,7 +164,10 @@ async fn resolve_target_probe(
         target.repo
     );
     match (node, target.locked_repo_id) {
-        (Some(found), _) => build_found_probe(client, target, found),
+        (Some(mut found), _) => {
+            paginate_repo_refs(client, &mut found).await?;
+            build_found_probe(client, target, &found)
+        }
         (None, None) => Ok(UpstreamProbe::Deleted { url: fallback_url }),
         (None, Some(locked_id)) => {
             follow_id_or_deleted(client, target, locked_id, fallback_url).await
@@ -155,13 +189,99 @@ async fn follow_id_or_deleted(
                 repo: new_repo,
                 ..target.clone()
             };
-            let single = execute_chunk(client, &[renamed_target.clone()]).await?;
-            match single.get("r0").and_then(Option::as_ref) {
-                Some(found) => build_found_probe(client, &renamed_target, found),
+            let mut single = execute_chunk(client, &[renamed_target.clone()]).await?;
+            let Some(node_opt) = single.remove("r0") else {
+                return Err(ForgeError::GitHub(GitHubError::Decode {
+                    operation: "probe_github_batch",
+                    message: "GraphQL rename follow-up omitted alias `r0`".to_owned(),
+                }));
+            };
+            match node_opt {
+                Some(mut found) => {
+                    paginate_repo_refs(client, &mut found).await?;
+                    build_found_probe(client, &renamed_target, &found)
+                }
                 None => Ok(UpstreamProbe::Deleted { url: fallback_url }),
             }
         }
     }
+}
+
+async fn paginate_repo_refs(
+    client: &GitHubClient,
+    node: &mut GraphQlRepoNode,
+) -> Result<(), ForgeError> {
+    let Some((owner, repo)) = node.name_with_owner.split_once('/') else {
+        return Err(ForgeError::InvalidSlug {
+            slug: node.name_with_owner.clone(),
+        });
+    };
+    let owner = owner.to_owned();
+    let repo = repo.to_owned();
+    if let Some(conn) = node.branches.as_mut() {
+        paginate_connection(client, &owner, &repo, "refs/heads/", conn).await?;
+    }
+    if let Some(conn) = node.tags.as_mut() {
+        paginate_connection(client, &owner, &repo, "refs/tags/", conn).await?;
+    }
+    Ok(())
+}
+
+async fn paginate_connection(
+    client: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    ref_prefix: &str,
+    conn: &mut GraphQlRefConnection,
+) -> Result<(), ForgeError> {
+    let mut pages = 0_usize;
+    while let Some(page) = conn.cursor_page.as_ref().filter(|page| page.has_next_page) {
+        let Some(cursor) = page.end_cursor.as_deref() else {
+            break;
+        };
+        pages += 1;
+        let next_conn = fetch_next_ref_page(client, owner, repo, ref_prefix, cursor, pages).await?;
+        conn.nodes.extend(next_conn.nodes);
+        conn.cursor_page = next_conn.cursor_page;
+    }
+    Ok(())
+}
+
+async fn fetch_next_ref_page(
+    client: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    ref_prefix: &str,
+    cursor: &str,
+    page_number: usize,
+) -> Result<GraphQlRefConnection, ForgeError> {
+    if page_number > MAX_REF_PAGES {
+        return Err(ForgeError::GitHub(GitHubError::Decode {
+            operation: "probe_github_refs_page",
+            message: format!(
+                "ref pagination for `{owner}/{repo}` `{ref_prefix}` exceeded {MAX_REF_PAGES} pages"
+            ),
+        }));
+    }
+    let query = build_refs_page_query(owner, repo, ref_prefix, cursor)?;
+    let bytes = send_graphql_query(client, "probe_github_refs_page", &query).await?;
+    let envelope: GraphQlRefPageEnvelope = serde_json::from_slice(&bytes).map_err(|err| {
+        ForgeError::GitHub(GitHubError::Decode {
+            operation: "probe_github_refs_page",
+            message: err.to_string(),
+        })
+    })?;
+    check_graphql_errors("probe_github_refs_page", &envelope.errors)?;
+    envelope
+        .payload
+        .and_then(|payload| payload.repository)
+        .and_then(|repo_node| repo_node.refs)
+        .ok_or_else(|| {
+            ForgeError::GitHub(GitHubError::Decode {
+                operation: "probe_github_refs_page",
+                message: format!("ref pagination for `{owner}/{repo}` omitted `refs`"),
+            })
+        })
 }
 
 async fn lookup_repo_by_id(
@@ -284,128 +404,4 @@ fn compile_matcher(
             message: err.to_string(),
         })
     })
-}
-
-fn build_batch_query(chunk: &[GitHubProbeTarget]) -> Result<String, ForgeError> {
-    let mut query = String::from("query {");
-    for (idx, target) in chunk.iter().enumerate() {
-        validate_slug_part(&target.owner)?;
-        validate_slug_part(&target.repo)?;
-        let owner_lit =
-            serde_json::to_string(&target.owner)
-                .ok()
-                .ok_or_else(|| ForgeError::InvalidSlug {
-                    slug: target.owner.clone(),
-                })?;
-        let repo_lit =
-            serde_json::to_string(&target.repo)
-                .ok()
-                .ok_or_else(|| ForgeError::InvalidSlug {
-                    slug: target.repo.clone(),
-                })?;
-        let rel_limit = target.release_limit.min(100);
-        let rel_block = if rel_limit > 0 {
-            format!(
-                r" releases(first: {rel_limit}, orderBy: {{ field: CREATED_AT, direction: DESC }}) {{ nodes {{ tagName releaseAssets(first: 100) {{ nodes {{ name }} }} }} }}"
-            )
-        } else {
-            String::new()
-        };
-        let _ = write!(
-            query,
-            r#" r{idx}: repository(owner: {owner_lit}, name: {repo_lit}) {{ databaseId nameWithOwner defaultBranchRef {{ name }} branches: refs(refPrefix: "refs/heads/", first: 100) {{ nodes {{ name target {{ oid }} }} }} tags: refs(refPrefix: "refs/tags/", first: 100) {{ nodes {{ name target {{ oid }} }} }}{rel_block} }}"#
-        );
-    }
-    query.push_str(" }");
-    Ok(query)
-}
-
-fn validate_slug_part(part: &str) -> Result<(), ForgeError> {
-    let ok = !part.is_empty()
-        && part
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-    if !ok {
-        return Err(ForgeError::InvalidSlug {
-            slug: part.to_owned(),
-        });
-    }
-    Ok(())
-}
-
-#[derive(Debug, Deserialize)]
-struct GraphQlBatchEnvelope {
-    #[serde(rename = "data")]
-    repos: Option<BTreeMap<String, Option<GraphQlRepoNode>>>,
-    #[serde(default)]
-    errors: Vec<GraphQlErrorEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GraphQlErrorEntry {
-    #[serde(rename = "type")]
-    category: Option<String>,
-    message: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GraphQlRepoNode {
-    database_id: Option<u64>,
-    name_with_owner: String,
-    default_branch_ref: Option<GraphQlBranchName>,
-    branches: Option<GraphQlRefConnection>,
-    tags: Option<GraphQlRefConnection>,
-    releases: Option<GraphQlReleaseConnection>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GraphQlBranchName {
-    name: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct GraphQlRefConnection {
-    #[serde(default)]
-    nodes: Vec<Option<GraphQlRefNode>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GraphQlRefNode {
-    name: String,
-    target: Option<GraphQlTargetOid>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GraphQlTargetOid {
-    oid: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct GraphQlReleaseConnection {
-    #[serde(default)]
-    nodes: Vec<Option<GraphQlReleaseNode>>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GraphQlReleaseNode {
-    tag_name: String,
-    release_assets: Option<GraphQlAssetConnection>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GraphQlAssetConnection {
-    #[serde(default)]
-    nodes: Vec<Option<GraphQlAssetNode>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GraphQlAssetNode {
-    name: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct RepoByIdResponse {
-    full_name: String,
 }

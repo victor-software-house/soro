@@ -23,6 +23,10 @@ pub struct GitmodulesEntry {
     pub url: String,
     /// Optional tracked branch name.
     pub branch: Option<String>,
+    /// Additional preserved submodule keys (such as `shallow`, `update`, or
+    /// `ignore`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
 }
 
 /// Difference found between expected catalog submodules and `.gitmodules`.
@@ -63,7 +67,8 @@ pub enum SubmoduleDrift {
     },
 }
 
-/// Parses `.gitmodules` text into entries keyed by relative `path`.
+/// Parses `.gitmodules` text into entries keyed by relative `path`, preserving
+/// extra submodule settings and decoding Git config quoted values.
 ///
 /// # Errors
 ///
@@ -91,11 +96,12 @@ pub fn parse_gitmodules(
                 path: String::new(),
                 url: String::new(),
                 branch: None,
+                extra: BTreeMap::new(),
             });
             continue;
         }
-        let (section, key, val) = match (current.as_mut(), line.split_once('=')) {
-            (Some(section), Some((key, val))) => (section, key.trim(), val.trim().to_owned()),
+        let (section, key, raw_val) = match (current.as_mut(), line.split_once('=')) {
+            (Some(section), Some((key, val))) => (section, key.trim(), val.trim()),
             (None, _) => {
                 return Err(GitError::Submodule {
                     path: source_path.to_path_buf(),
@@ -109,11 +115,14 @@ pub fn parse_gitmodules(
                 });
             }
         };
+        let val = decode_config_field(source_path, raw_val)?;
         match key {
             "path" => section.path = val,
             "url" => section.url = val,
             "branch" => section.branch = Some(val),
-            _ => {}
+            other => {
+                section.extra.insert(other.to_owned(), val);
+            }
         }
     }
 
@@ -124,24 +133,43 @@ pub fn parse_gitmodules(
     Ok(entries)
 }
 
-/// Renders submodule entries into sorted `.gitmodules` text.
-#[must_use]
-pub fn render_gitmodules<'a>(entries: impl IntoIterator<Item = &'a GitmodulesEntry>) -> String {
+/// Renders submodule entries into sorted, safely escaped `.gitmodules` text.
+///
+/// # Errors
+///
+/// Returns [`GitError::Submodule`] if any name, key, or value contains control
+/// characters such as newlines.
+pub fn render_gitmodules<'a>(
+    entries: impl IntoIterator<Item = &'a GitmodulesEntry>,
+) -> Result<String, GitError> {
     let sorted: BTreeMap<&str, &GitmodulesEntry> = entries
         .into_iter()
         .map(|entry| (entry.path.as_str(), entry))
         .collect();
     let mut out = String::new();
     for entry in sorted.values() {
-        let name = &entry.name;
+        let name = escape_section_name(&entry.name)?;
+        let path_val = encode_config_field(&entry.path)?;
+        let url_val = encode_config_field(&entry.url)?;
         let _ = writeln!(out, r#"[submodule "{name}"]"#);
-        let _ = writeln!(out, "\tpath = {}", entry.path);
-        let _ = writeln!(out, "\turl = {}", entry.url);
+        let _ = writeln!(out, "\tpath = {path_val}");
+        let _ = writeln!(out, "\turl = {url_val}");
         if let Some(branch) = entry.branch.as_deref() {
-            let _ = writeln!(out, "\tbranch = {branch}");
+            let branch_val = encode_config_field(branch)?;
+            let _ = writeln!(out, "\tbranch = {branch_val}");
+        }
+        for (key, val) in &entry.extra {
+            if !is_valid_config_key(key) {
+                return Err(GitError::Submodule {
+                    path: PathBuf::from(&entry.path),
+                    reason: format!("invalid gitmodules key `{key}`"),
+                });
+            }
+            let encoded = encode_config_field(val)?;
+            let _ = writeln!(out, "\t{key} = {encoded}");
         }
     }
-    out
+    Ok(out)
 }
 
 /// Compares expected catalog submodules with actual `.gitmodules` entries.
@@ -186,22 +214,37 @@ pub fn check_gitmodules_parity(
     drift
 }
 
-/// Writes `.gitmodules` atomically via temp file, fsync, and rename.
+/// Writes `.gitmodules` atomically via temp file, fsync, and rename,
+/// preserving existing unmanaged keys on matching submodule paths.
 ///
 /// Returns `Ok(true)` when the file changed on disk, or `Ok(false)` when it
-/// already matched `entries`.
+/// already matched.
 ///
 /// # Errors
 ///
-/// Returns [`GitError::Io`] if reading, writing, syncing, or renaming fails.
+/// Returns [`GitError::Submodule`] if values contain control characters or
+/// [`GitError::Io`] if reading, writing, syncing, or renaming fails.
 pub fn sync_gitmodules_file(
     gitmodules_path: &Path,
     entries: &BTreeMap<String, GitmodulesEntry>,
 ) -> Result<bool, GitError> {
-    let rendered = render_gitmodules(entries.values());
-    if let Ok(existing) = fs::read_to_string(gitmodules_path)
-        && existing == rendered
-    {
+    let existing_raw = fs::read_to_string(gitmodules_path).ok();
+    let existing_parsed = existing_raw
+        .as_deref()
+        .and_then(|raw| parse_gitmodules(gitmodules_path, raw).ok())
+        .unwrap_or_default();
+
+    let mut merged = entries.clone();
+    for (path, entry) in &mut merged {
+        if let Some(prev) = existing_parsed.get(path) {
+            for (k, v) in &prev.extra {
+                entry.extra.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+
+    let rendered = render_gitmodules(merged.values())?;
+    if existing_raw.as_deref() == Some(rendered.as_str()) {
         return Ok(false);
     }
     let parent = gitmodules_path
@@ -244,18 +287,90 @@ fn parse_section_header(source_path: &Path, line: &str) -> Result<String, GitErr
             path: source_path.to_path_buf(),
             reason: format!("unclosed section header `{line}`"),
         })?;
-    let name = inner
+    let quoted = inner
         .trim()
         .strip_prefix("submodule")
         .map(str::trim)
-        .and_then(|quoted| quoted.strip_prefix('"'))
-        .and_then(|quoted| quoted.strip_suffix('"'))
-        .filter(|name| !name.is_empty())
+        .filter(|rest| rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2)
         .ok_or_else(|| GitError::Submodule {
             path: source_path.to_path_buf(),
             reason: format!("invalid submodule section header `{line}`"),
         })?;
-    Ok(name.to_owned())
+    let decoded = decode_config_field(source_path, quoted)?;
+    if decoded.is_empty() {
+        return Err(GitError::Submodule {
+            path: source_path.to_path_buf(),
+            reason: format!("empty submodule section name in `{line}`"),
+        });
+    }
+    Ok(decoded)
+}
+
+fn escape_section_name(name: &str) -> Result<String, GitError> {
+    reject_control_chars(name)?;
+    Ok(name.replace('\\', r"\\").replace('"', r#"\""#))
+}
+
+fn encode_config_field(text: &str) -> Result<String, GitError> {
+    reject_control_chars(text)?;
+    let needs_quotes = text.is_empty()
+        || text.starts_with(' ')
+        || text.ends_with(' ')
+        || text.contains(['#', ';', '"', '\\', '\t']);
+    if !needs_quotes {
+        return Ok(text.to_owned());
+    }
+    let escaped = text.replace('\\', r"\\").replace('"', r#"\""#);
+    Ok(format!(r#""{escaped}""#))
+}
+
+fn decode_config_field(source_path: &Path, raw: &str) -> Result<String, GitError> {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_quotes = false;
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '\\' => match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => {
+                    return Err(GitError::Submodule {
+                        path: source_path.to_path_buf(),
+                        reason: "trailing backslash in gitmodules value".to_owned(),
+                    });
+                }
+            },
+            '#' | ';' if !in_quotes => break,
+            other => out.push(other),
+        }
+    }
+    if in_quotes {
+        return Err(GitError::Submodule {
+            path: source_path.to_path_buf(),
+            reason: format!("unclosed quote in gitmodules value `{raw}`"),
+        });
+    }
+    Ok(out.trim_end().to_owned())
+}
+
+fn reject_control_chars(value: &str) -> Result<(), GitError> {
+    if value.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(GitError::Submodule {
+            path: PathBuf::from(".gitmodules"),
+            reason: "gitmodules value contains control characters".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn is_valid_config_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 fn insert_section(

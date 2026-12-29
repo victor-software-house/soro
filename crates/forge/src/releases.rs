@@ -9,15 +9,38 @@ use ctl_forge::{
         GitHubClient, GitHubError,
         generated::{
             client::{ReposCreateReleaseParams, ReposUploadReleaseAssetParams},
-            types::ReposCreateReleaseBody,
+            types::{ReposCreateReleaseBody, ReposCreateReleaseBodyMakeLatest},
         },
     },
 };
+use reqwest::{Client, Response, redirect::Policy};
 use serde::Serialize;
 use soro_core::GlobMatcher;
 use tokio::{sync::Semaphore, task::JoinSet};
 
 use crate::error::ForgeError;
+
+/// Controls whether a created mirror release becomes the latest release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReleaseMakeLatest {
+    /// Mark this release as the repository's latest release.
+    True,
+    /// Do not mark this release as latest.
+    False,
+    /// Use GitHub's legacy date/semver latest logic.
+    Legacy,
+}
+
+impl From<ReleaseMakeLatest> for ReposCreateReleaseBodyMakeLatest {
+    fn from(value: ReleaseMakeLatest) -> Self {
+        match value {
+            ReleaseMakeLatest::True => Self::True,
+            ReleaseMakeLatest::False => Self::False,
+            ReleaseMakeLatest::Legacy => Self::Legacy,
+        }
+    }
+}
 
 /// One upstream release asset to copy to a mirror release.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +66,11 @@ pub struct ReleaseSyncRequest<'a> {
     pub name: Option<&'a str>,
     /// Optional release notes body.
     pub body: Option<&'a str>,
+    /// Mark the created mirror release as a prerelease.
+    #[bok(default)]
+    pub prerelease: bool,
+    /// Control whether GitHub marks the created release as latest.
+    pub make_latest: Option<ReleaseMakeLatest>,
     /// Create the mirror release before asset upload.
     #[bok(default)]
     pub create_release: bool,
@@ -75,7 +103,17 @@ pub struct ReleaseSyncOutcome {
     pub skipped_oversize: Vec<String>,
 }
 
+struct AssetCopier {
+    upload_client: GitHubClient,
+    download_client: Client,
+    allowed_hosts: AllowedHosts,
+    max_asset_bytes: u64,
+}
+
 /// Syncs one release and copies matched assets under a bounded worker cap.
+///
+/// Upstream asset downloads use a dedicated credential-free HTTP client with
+/// redirects disabled, enforcing `max_asset_bytes` before buffering each chunk.
 ///
 /// # Errors
 ///
@@ -87,18 +125,7 @@ pub async fn sync_release(
     request: &ReleaseSyncRequest<'_>,
 ) -> Result<ReleaseSyncOutcome, ForgeError> {
     let (release_id, created_release) = if request.create_release {
-        (
-            create_mirror_release(
-                client,
-                request.owner,
-                request.repo,
-                request.tag,
-                request.name,
-                request.body,
-            )
-            .await?,
-            true,
-        )
+        (create_mirror_release(client, request).await?, true)
     } else {
         let id = request.existing_release_id.ok_or_else(|| {
             ForgeError::GitHub(GitHubError::Decode {
@@ -125,16 +152,35 @@ pub async fn sync_release(
         to_upload.push(asset.clone());
     }
 
+    let download_client = Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .map_err(|source| {
+            ForgeError::GitHub(GitHubError::Transport {
+                operation: "build_asset_download_client",
+                source: source.without_url(),
+            })
+        })?;
+
     let permits = Arc::new(Semaphore::new(request.max_parallel.clamp(1, 16)));
-    let allowed = Arc::new(request.allowed_hosts.clone());
+    let copier = Arc::new(AssetCopier {
+        upload_client: client.clone(),
+        download_client,
+        allowed_hosts: request.allowed_hosts.clone(),
+        max_asset_bytes: request.max_asset_bytes,
+    });
     let mut join_set = JoinSet::new();
     for asset in to_upload {
         let sem = Arc::clone(&permits);
-        let allowed_hosts = Arc::clone(&allowed);
-        let client_clone = client.clone();
-        let owner = request.owner.to_owned();
-        let repo = request.repo.to_owned();
-        let limit = request.max_asset_bytes;
+        let worker = Arc::clone(&copier);
+        let upload_template = ReposUploadReleaseAssetParams {
+            label: None,
+            name: asset.name.clone(),
+            owner: request.owner.to_owned(),
+            release_id,
+            repo: request.repo.to_owned(),
+            body: None,
+        };
         join_set.spawn(async move {
             let _permit = sem.acquire_owned().await.map_err(|err| {
                 ForgeError::GitHub(GitHubError::Decode {
@@ -142,16 +188,7 @@ pub async fn sync_release(
                     message: err.to_string(),
                 })
             })?;
-            copy_single_asset(
-                &client_clone,
-                &allowed_hosts,
-                &owner,
-                &repo,
-                release_id,
-                &asset,
-                limit,
-            )
-            .await
+            copy_single_asset(&worker, upload_template, &asset).await
         });
     }
 
@@ -179,24 +216,20 @@ pub async fn sync_release(
 
 async fn create_mirror_release(
     client: &GitHubClient,
-    owner: &str,
-    repo: &str,
-    tag: &str,
-    name: Option<&str>,
-    body: Option<&str>,
+    request: &ReleaseSyncRequest<'_>,
 ) -> Result<i64, ForgeError> {
     let params = ReposCreateReleaseParams {
-        owner: owner.to_owned(),
-        repo: repo.to_owned(),
+        owner: request.owner.to_owned(),
+        repo: request.repo.to_owned(),
         body: ReposCreateReleaseBody {
-            body: body.map(ToOwned::to_owned),
+            body: request.body.map(ToOwned::to_owned),
             discussion_category_name: None,
             draft: Some(false),
             generate_release_notes: Some(false),
-            make_latest: None,
-            name: name.map(ToOwned::to_owned),
-            prerelease: Some(false),
-            tag_name: tag.to_owned(),
+            make_latest: request.make_latest.map(Into::into),
+            name: request.name.map(ToOwned::to_owned),
+            prerelease: Some(request.prerelease),
+            tag_name: request.tag.to_owned(),
             target_commitish: None,
         },
     };
@@ -211,23 +244,53 @@ async fn create_mirror_release(
     created.id.ok_or_else(|| {
         ForgeError::GitHub(GitHubError::Decode {
             operation: "repos_create_release",
-            message: format!("created release for tag `{tag}` omitted numeric id"),
+            message: format!(
+                "created release for tag `{}` omitted numeric id",
+                request.tag
+            ),
         })
     })
 }
 
 async fn copy_single_asset(
-    client: &GitHubClient,
+    copier: &AssetCopier,
+    mut upload: ReposUploadReleaseAssetParams,
+    asset: &SourceReleaseAsset,
+) -> Result<String, ForgeError> {
+    let bytes = download_asset_bounded(
+        &copier.download_client,
+        &copier.allowed_hosts,
+        asset,
+        copier.max_asset_bytes,
+    )
+    .await?;
+    upload.body = Some(bytes);
+
+    match copier
+        .upload_client
+        .rest()
+        .repos_upload_release_asset(upload)
+        .send()
+        .await
+    {
+        Ok(_) => Ok(asset.name.clone()),
+        Err(err) => Err(ForgeError::GitHub(
+            copier
+                .upload_client
+                .map_rest_error("repos_upload_release_asset", err)
+                .await,
+        )),
+    }
+}
+
+async fn download_asset_bounded(
+    download_client: &Client,
     allowed_hosts: &AllowedHosts,
-    owner: &str,
-    repo: &str,
-    release_id: i64,
     asset: &SourceReleaseAsset,
     max_asset_bytes: u64,
-) -> Result<String, ForgeError> {
+) -> Result<Vec<u8>, ForgeError> {
     let validated_url = allowed_hosts.validate_url(&asset.download_url)?;
-    let response = client
-        .http_client()
+    let mut response = download_client
         .get(validated_url)
         .send()
         .await
@@ -237,37 +300,51 @@ async fn copy_single_asset(
                 source: source.without_url(),
             })
         })?;
-    let bytes = client
-        .read_response_bytes("download_release_asset", response)
-        .await?;
-    let actual_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if max_asset_bytes > 0 && actual_size > max_asset_bytes {
-        return Err(ForgeError::AssetTooLarge {
-            asset: asset.name.clone(),
-            size: actual_size,
-            limit: max_asset_bytes,
-        });
-    }
+    check_download_head(&response, &asset.name, max_asset_bytes)?;
 
-    let upload = ReposUploadReleaseAssetParams {
-        label: None,
-        name: asset.name.clone(),
-        owner: owner.to_owned(),
-        release_id,
-        repo: repo.to_owned(),
-        body: Some(bytes),
-    };
-    match client
-        .rest()
-        .repos_upload_release_asset(upload)
-        .send()
-        .await
-    {
-        Ok(_) => Ok(asset.name.clone()),
-        Err(err) => Err(ForgeError::GitHub(
-            client
-                .map_rest_error("repos_upload_release_asset", err)
-                .await,
-        )),
+    let mut bytes = Vec::new();
+    let mut total = 0_u64;
+    while let Some(chunk) = response.chunk().await.map_err(|source| {
+        ForgeError::GitHub(GitHubError::Transport {
+            operation: "download_release_asset",
+            source: source.without_url(),
+        })
+    })? {
+        let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        total = total.saturating_add(chunk_len);
+        if max_asset_bytes > 0 && total > max_asset_bytes {
+            return Err(ForgeError::AssetTooLarge {
+                asset: asset.name.clone(),
+                size: total,
+                limit: max_asset_bytes,
+            });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn check_download_head(
+    response: &Response,
+    asset_name: &str,
+    max_asset_bytes: u64,
+) -> Result<(), ForgeError> {
+    let status = response.status();
+    match (status.is_success(), response.content_length()) {
+        (false, _) => Err(ForgeError::GitHub(GitHubError::HttpStatus {
+            operation: "download_release_asset",
+            status: status.as_u16(),
+            rate_limit_remaining: None,
+            retry_after: None,
+            body: format!("asset download returned HTTP {status}"),
+        })),
+        (true, Some(content_len)) if max_asset_bytes > 0 && content_len > max_asset_bytes => {
+            Err(ForgeError::AssetTooLarge {
+                asset: asset_name.to_owned(),
+                size: content_len,
+                limit: max_asset_bytes,
+            })
+        }
+        (true, _) => Ok(()),
     }
 }

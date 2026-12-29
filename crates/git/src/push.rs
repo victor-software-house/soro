@@ -299,12 +299,9 @@ fn parse_receive_refs(body: &[u8], secret: &str) -> Result<BTreeMap<String, Obje
     match iter.next() {
         Some(PktLine::Payload(line))
             if line.strip_suffix(b"\n").unwrap_or(&line) == b"# service=git-receive-pack" => {}
-        other => {
+        _ => {
             return Err(GitError::Protocol {
-                message: redact(
-                    &format!("unexpected git-receive-pack header: {other:?}"),
-                    secret,
-                ),
+                message: "unexpected git-receive-pack header".to_owned(),
             });
         }
     }

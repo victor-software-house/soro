@@ -25,6 +25,7 @@ fn gitmodules_round_trips_detects_drift_and_syncs_atomically() {
                 path: "repos/alpha".to_owned(),
                 url: "https://github.com/acme/alpha.git".to_owned(),
                 branch: Some("main".to_owned()),
+                extra: BTreeMap::from([("shallow".to_owned(), "true".to_owned())]),
             },
         ),
         (
@@ -34,6 +35,7 @@ fn gitmodules_round_trips_detects_drift_and_syncs_atomically() {
                 path: "repos/beta".to_owned(),
                 url: "https://github.com/acme/beta.git".to_owned(),
                 branch: None,
+                extra: BTreeMap::new(),
             },
         ),
     ]);
@@ -42,6 +44,19 @@ fn gitmodules_round_trips_detects_drift_and_syncs_atomically() {
     assert!(changed, "first write reports changed");
     let unchanged = sync_gitmodules_file(&path, &expected).expect("idempotent write succeeds");
     assert!(!unchanged, "second identical write reports no change");
+
+    let mut without_extra = expected.clone();
+    without_extra
+        .get_mut("repos/alpha")
+        .expect("alpha present")
+        .extra
+        .clear();
+    let preserved_unchanged =
+        sync_gitmodules_file(&path, &without_extra).expect("preserves existing extra keys");
+    assert!(
+        !preserved_unchanged,
+        "existing extra key preserved without rewriting"
+    );
 
     let raw = fs::read_to_string(&path).expect("reads .gitmodules");
     let parsed = parse_gitmodules(&path, &raw).expect("parses .gitmodules");
@@ -69,6 +84,7 @@ fn gitmodules_round_trips_detects_drift_and_syncs_atomically() {
             path: "repos/extra".to_owned(),
             url: "https://github.com/acme/extra.git".to_owned(),
             branch: None,
+            extra: BTreeMap::new(),
         },
     );
 
@@ -98,9 +114,21 @@ fn gitmodules_round_trips_detects_drift_and_syncs_atomically() {
         "detects url, branch, missing, and extra drift"
     );
 
-    assert!(
-        !render_gitmodules(expected.values()).is_empty(),
-        "render produces non-empty content"
+    let rendered = render_gitmodules(expected.values()).expect("render succeeds");
+    assert!(!rendered.is_empty(), "render produces non-empty content");
+
+    let injected = GitmodulesEntry {
+        name: "bad\rsection".to_owned(),
+        path: "repos/bad".to_owned(),
+        url: "https://github.com/acme/bad.git".to_owned(),
+        branch: None,
+        extra: BTreeMap::new(),
+    };
+    let inject_err = render_gitmodules([&injected]).expect_err("control chars rejected");
+    assert_eq!(
+        inject_err.code(),
+        "soro.git.submodule",
+        "control char rejection code"
     );
 
     let bad = parse_gitmodules(&path, &broken_gitmodules()).expect_err("missing url fails");
@@ -187,6 +215,7 @@ fn local_gix_ancestry_and_checkout_modes_protect_dirty_trees() {
             .target_dir(&clone_dir)
             .remote_url("https://github.com/acme/demo.git")
             .mode(CheckoutMode::Clone)
+            .branch("trunk")
             .build(),
     )
     .expect("clone init succeeds");
@@ -198,6 +227,11 @@ fn local_gix_ancestry_and_checkout_modes_protect_dirty_trees() {
         },
         "clone initialized"
     );
+    assert_eq!(
+        fs::read_to_string(clone_dir.join(".git/HEAD")).expect("reads HEAD"),
+        "ref: refs/heads/trunk\n",
+        "branch applied to initial HEAD"
+    );
     assert!(
         head_commit_hex(&clone_dir)
             .expect("reads empty head")
@@ -208,7 +242,7 @@ fn local_gix_ancestry_and_checkout_modes_protect_dirty_trees() {
     let clone_ready = prepare_checkout(
         &CheckoutSpec::builder()
             .target_dir(&clone_dir)
-            .remote_url("https://github.com/acme/demo.git")
+            .remote_url("https://github.com/acme/demo-renamed.git")
             .mode(CheckoutMode::Clone)
             .build(),
     )
@@ -221,18 +255,27 @@ fn local_gix_ancestry_and_checkout_modes_protect_dirty_trees() {
         },
         "clean clone ready"
     );
+    assert!(
+        fs::read_to_string(clone_dir.join(".git/config"))
+            .expect("reads config")
+            .contains("https://github.com/acme/demo-renamed.git"),
+        "origin URL updated on existing clean repo"
+    );
 
     write_test_file(&clone_dir.join("local.rs"), "fn dirty() {}\n");
     let dirty_err = prepare_checkout(
         &CheckoutSpec::builder()
             .target_dir(&clone_dir)
-            .remote_url("https://github.com/acme/demo.git")
+            .remote_url("https://github.com/acme/demo-renamed.git")
             .mode(CheckoutMode::Clone)
             .build(),
+    )
+    .expect_err("dirty worktree must be rejected");
+    assert_eq!(
+        dirty_err.code(),
+        "soro.git.dirty_worktree",
+        "dirty tree code"
     );
-    if let Err(err) = dirty_err {
-        assert_eq!(err.code(), "soro.git.dirty_worktree", "dirty tree code");
-    }
 
     let bad_oid = is_ancestor(&bare_dir, "not-hex", &c1.to_string()).expect_err("bad oid fails");
     assert_eq!(bad_oid.code(), "soro.git.object", "bad oid code");

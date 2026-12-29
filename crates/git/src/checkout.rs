@@ -1,12 +1,16 @@
 //! Local Git ancestry, dirty checks, and checkout mode setup via `gix`.
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
 
 use bok::Builder;
-use ctl_git::gix::{self, ObjectId};
+use ctl_git::gix::{
+    self, ObjectId,
+    objs::{self, Kind as ObjKind},
+};
 use serde::Serialize;
 use soro_core::CheckoutMode;
 
@@ -17,11 +21,11 @@ use crate::error::GitError;
 pub struct CheckoutSpec<'a> {
     /// Target directory on disk.
     pub target_dir: &'a Path,
-    /// Remote URL stored as `origin` when initializing.
+    /// Remote URL stored as `origin` when initializing or updating.
     pub remote_url: &'a str,
     /// Checkout mode (`clone`, `submodule`, `bare`, or `remote`).
     pub mode: CheckoutMode,
-    /// Optional branch name to track.
+    /// Optional branch name written to `HEAD` when initializing.
     pub branch: Option<&'a str>,
 }
 
@@ -31,14 +35,14 @@ pub struct CheckoutSpec<'a> {
 pub enum CheckoutOutcome {
     /// Entry uses `remote` mode; no local checkout was touched.
     RemoteOnly,
-    /// New bare or working-tree repo was initialized on disk.
+    /// Bare or working-tree repo was initialized on disk.
     Initialized {
         /// Checkout directory path.
         path: PathBuf,
         /// Mode applied.
         mode: CheckoutMode,
     },
-    /// Existing checkout is clean and ready for updates.
+    /// Existing checkout is clean and its `origin` URL is up to date.
     Ready {
         /// Checkout directory path.
         path: PathBuf,
@@ -83,7 +87,8 @@ pub fn is_ancestor(
     Ok(false)
 }
 
-/// Reports whether the working tree at `repo_path` has local changes.
+/// Reports whether the working tree at `repo_path` has modified, deleted, or
+/// untracked files.
 ///
 /// Bare repos always return `Ok(false)`.
 ///
@@ -93,29 +98,72 @@ pub fn is_ancestor(
 /// status fails.
 pub fn is_worktree_dirty(repo_path: &Path) -> Result<bool, GitError> {
     let repo = open_repo(repo_path)?;
-    if repo.is_bare() {
+    let Some(work_dir) = (!repo.is_bare()).then(|| repo.work_dir()).flatten() else {
         return Ok(false);
-    }
-    repo.is_dirty().map_err(|err| GitError::Object {
+    };
+    let index = repo.index_or_empty().map_err(|err| GitError::Object {
         oid: String::from("HEAD"),
-        reason: format!("inspect worktree status: {err}"),
-    })
+        reason: format!("load git index: {err}"),
+    })?;
+
+    let mut tracked = BTreeMap::new();
+    for entry in index.entries() {
+        let rel = entry.path(&index).to_string();
+        tracked.insert(PathBuf::from(rel), entry.id);
+    }
+
+    let mut disk_files = Vec::new();
+    collect_worktree_files(work_dir, work_dir, &mut disk_files)?;
+
+    for rel in &disk_files {
+        if is_file_modified_or_untracked(&repo, work_dir, &tracked, rel)? {
+            return Ok(true);
+        }
+    }
+
+    Ok(disk_files.len() != tracked.len())
 }
 
-/// Reads the current `HEAD` commit hash of `repo_path`, if any.
+fn is_file_modified_or_untracked(
+    repo: &gix::Repository,
+    work_dir: &Path,
+    tracked: &BTreeMap<PathBuf, ObjectId>,
+    rel: &Path,
+) -> Result<bool, GitError> {
+    let Some(&expected_oid) = tracked.get(rel) else {
+        return Ok(true);
+    };
+    let abs = work_dir.join(rel);
+    let bytes = fs::read(&abs).map_err(|source| GitError::Io { path: abs, source })?;
+    let actual_oid =
+        objs::compute_hash(repo.object_hash(), ObjKind::Blob, &bytes).map_err(|err| {
+            GitError::Object {
+                oid: expected_oid.to_string(),
+                reason: err.to_string(),
+            }
+        })?;
+    Ok(actual_oid != expected_oid)
+}
+
+/// Reads the current `HEAD` commit hash of the exact repo at `repo_path`, if
+/// any.
+///
+/// Opens `repo_path` directly without walking parent folders.
 ///
 /// # Errors
 ///
-/// Returns [`GitError::Repo`] if repo discovery fails.
+/// Returns [`GitError::Object`] if `repo_path` is not a valid Git repo.
 pub fn head_commit_hex(repo_path: &Path) -> Result<Option<String>, GitError> {
-    let repo = ctl_git::discover(repo_path)?;
-    Ok(ctl_git::head_oid(&repo).map(|oid| oid.to_string()))
+    let repo = open_repo(repo_path)?;
+    Ok(ctl_git::head_oid(&repo).ok())
 }
 
 /// Prepares a local checkout directory according to `spec.mode`.
 ///
 /// Never overwrites a dirty working tree: returns [`GitError::DirtyWorktree`]
-/// when an existing `clone` or `submodule` checkout has uncommitted edits.
+/// when an existing `clone` or `submodule` checkout has uncommitted or
+/// untracked files. Keeps the `origin` remote URL and optional branch `HEAD`
+/// aligned with `spec`.
 ///
 /// # Errors
 ///
@@ -124,16 +172,26 @@ pub fn head_commit_hex(repo_path: &Path) -> Result<Option<String>, GitError> {
 pub fn prepare_checkout(spec: &CheckoutSpec<'_>) -> Result<CheckoutOutcome, GitError> {
     match spec.mode {
         CheckoutMode::Remote => Ok(CheckoutOutcome::RemoteOnly),
-        CheckoutMode::Bare => prepare_bare(spec.target_dir, spec.remote_url),
+        CheckoutMode::Bare => prepare_bare(spec.target_dir, spec.remote_url, spec.branch),
         CheckoutMode::Clone | CheckoutMode::Submodule => {
-            prepare_worktree(spec.target_dir, spec.remote_url, spec.mode)
+            prepare_worktree(spec.target_dir, spec.remote_url, spec.branch, spec.mode)
         }
     }
 }
 
-fn prepare_bare(target_dir: &Path, remote_url: &str) -> Result<CheckoutOutcome, GitError> {
-    if target_dir.join("HEAD").exists() {
+fn prepare_bare(
+    target_dir: &Path,
+    remote_url: &str,
+    branch: Option<&str>,
+) -> Result<CheckoutOutcome, GitError> {
+    let config_path = target_dir.join("config");
+    let head_path = target_dir.join("HEAD");
+    if head_path.exists() {
         let _ = open_repo(target_dir)?;
+        sync_origin_config(&config_path, remote_url)?;
+        if let Some(branch_name) = branch {
+            write_symbolic_head(&head_path, branch_name)?;
+        }
         return Ok(CheckoutOutcome::Ready {
             path: target_dir.to_path_buf(),
             mode: CheckoutMode::Bare,
@@ -147,7 +205,10 @@ fn prepare_bare(target_dir: &Path, remote_url: &str) -> Result<CheckoutOutcome, 
         oid: String::from("HEAD"),
         reason: format!("init bare repo: {err}"),
     })?;
-    write_origin_config(&target_dir.join("config"), remote_url)?;
+    sync_origin_config(&config_path, remote_url)?;
+    if let Some(branch_name) = branch {
+        write_symbolic_head(&head_path, branch_name)?;
+    }
     Ok(CheckoutOutcome::Initialized {
         path: target_dir.to_path_buf(),
         mode: CheckoutMode::Bare,
@@ -157,14 +218,19 @@ fn prepare_bare(target_dir: &Path, remote_url: &str) -> Result<CheckoutOutcome, 
 fn prepare_worktree(
     target_dir: &Path,
     remote_url: &str,
+    branch: Option<&str>,
     mode: CheckoutMode,
 ) -> Result<CheckoutOutcome, GitError> {
-    if target_dir.join(".git").exists() {
+    let git_dir = target_dir.join(".git");
+    if git_dir.exists() {
         if is_worktree_dirty(target_dir)? {
             return Err(GitError::DirtyWorktree {
                 path: target_dir.to_path_buf(),
             });
         }
+        let repo = open_repo(target_dir)?;
+        let config_path = repo.git_dir().join("config");
+        sync_origin_config(&config_path, remote_url)?;
         return Ok(CheckoutOutcome::Ready {
             path: target_dir.to_path_buf(),
             mode,
@@ -178,29 +244,120 @@ fn prepare_worktree(
         oid: String::from("HEAD"),
         reason: format!("init repo: {err}"),
     })?;
-    write_origin_config(&target_dir.join(".git/config"), remote_url)?;
+    sync_origin_config(&git_dir.join("config"), remote_url)?;
+    if let Some(branch_name) = branch {
+        write_symbolic_head(&git_dir.join("HEAD"), branch_name)?;
+    }
     Ok(CheckoutOutcome::Initialized {
         path: target_dir.to_path_buf(),
         mode,
     })
 }
 
-fn write_origin_config(config_path: &Path, remote_url: &str) -> Result<(), GitError> {
-    let mut body = fs::read_to_string(config_path).unwrap_or_default();
-    if !body.contains(r#"[remote "origin"]"#) {
-        let block = [
-            "",
-            r#"[remote "origin"]"#,
-            &format!("\turl = {remote_url}"),
-            "\tfetch = +refs/heads/*:refs/remotes/origin/*",
-            "",
-        ]
-        .join("\n");
-        body.push_str(&block);
-        fs::write(config_path, body).map_err(|source| GitError::Io {
+fn write_symbolic_head(head_path: &Path, branch: &str) -> Result<(), GitError> {
+    if branch.is_empty()
+        || branch.contains("..")
+        || branch.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return Err(GitError::Protocol {
+            message: format!("invalid branch name `{branch}`"),
+        });
+    }
+    let content = format!("ref: refs/heads/{branch}\n");
+    fs::write(head_path, content).map_err(|source| GitError::Io {
+        path: head_path.to_path_buf(),
+        source,
+    })
+}
+
+fn sync_origin_config(config_path: &Path, remote_url: &str) -> Result<(), GitError> {
+    if remote_url.bytes().any(|b| b.is_ascii_control()) {
+        return Err(GitError::Protocol {
+            message: "remote URL contains control characters".to_owned(),
+        });
+    }
+    let existing = fs::read_to_string(config_path).map_err(|source| GitError::Io {
+        path: config_path.to_path_buf(),
+        source,
+    })?;
+    let updated = upsert_origin_url(&existing, remote_url);
+    if updated != existing {
+        fs::write(config_path, updated).map_err(|source| GitError::Io {
             path: config_path.to_path_buf(),
             source,
         })?;
+    }
+    Ok(())
+}
+
+fn upsert_origin_url(config: &str, remote_url: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_origin = false;
+    let mut found_origin = false;
+    let mut updated_url = false;
+
+    for line in config.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            if in_origin && !updated_url {
+                lines.push(format!("\turl = {remote_url}"));
+                updated_url = true;
+            }
+            in_origin = trimmed == r#"[remote "origin"]"#;
+            if in_origin {
+                found_origin = true;
+            }
+            lines.push(line.to_owned());
+            continue;
+        }
+        if in_origin
+            && trimmed
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "url")
+        {
+            lines.push(format!("\turl = {remote_url}"));
+            updated_url = true;
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+
+    if in_origin && !updated_url {
+        lines.push(format!("\turl = {remote_url}"));
+    }
+    if !found_origin {
+        lines.push(r#"[remote "origin"]"#.to_owned());
+        lines.push(format!("\turl = {remote_url}"));
+        lines.push("\tfetch = +refs/heads/*:refs/remotes/origin/*".to_owned());
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn collect_worktree_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), GitError> {
+    let entries = fs::read_dir(dir).map_err(|source| GitError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| GitError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let meta = entry.metadata().map_err(|source| GitError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if meta.is_dir() {
+            collect_worktree_files(root, &path, out)?;
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            out.push(rel.to_path_buf());
+        }
     }
     Ok(())
 }

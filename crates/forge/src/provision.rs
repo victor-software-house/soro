@@ -9,7 +9,7 @@ use ctl_forge::github::{
         client::{
             ActionsSetGithubActionsPermissionsRepositoryParams, ReposCreateInOrgParams,
             ReposCustomPropertiesForReposCreateOrUpdateRepositoryValuesParams,
-            ReposGetRepoRulesetsParams,
+            ReposCustomPropertiesForReposGetRepositoryValuesParams, ReposGetRepoRulesetsParams,
         },
         types::{
             ActionsSetGithubActionsPermissionsRepositoryBody,
@@ -92,10 +92,10 @@ pub async fn provision_mirror(
         set_repo_actions(client, request.org, request.repo, change).await?;
         outcome.actions_updated = Some(change);
     }
-    if request.patch_properties && !request.custom_properties.is_empty() {
-        patch_custom_properties(client, request.org, request.repo, request.custom_properties)
-            .await?;
-        outcome.properties_patched = true;
+    if request.patch_properties {
+        outcome.properties_patched =
+            patch_custom_properties(client, request.org, request.repo, request.custom_properties)
+                .await?;
     }
     Ok(outcome)
 }
@@ -119,7 +119,7 @@ pub async fn audit_mirror_rulesets(
         targets: None,
     };
     let rulesets = match client.rest().repos_get_repo_rulesets(params).send().await {
-        Ok(resp) => resp.into_value().body,
+        Ok(resp) => resp.into_value(),
         Err(err) => {
             return Err(ForgeError::GitHub(
                 client.map_rest_error("repos_get_repo_rulesets", err).await,
@@ -245,8 +245,31 @@ async fn patch_custom_properties(
     owner: &str,
     repo: &str,
     properties: &BTreeMap<String, String>,
-) -> Result<(), ForgeError> {
-    let entries = properties
+) -> Result<bool, ForgeError> {
+    let get_params = ReposCustomPropertiesForReposGetRepositoryValuesParams {
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+    };
+    let existing = match client
+        .rest()
+        .repos_custom_properties_for_repos_get_repository_values(get_params)
+        .send()
+        .await
+    {
+        Ok(resp) => resp.into_value(),
+        Err(err) => {
+            return Err(ForgeError::GitHub(
+                client
+                    .map_rest_error(
+                        "repos_custom_properties_for_repos_get_repository_values",
+                        err,
+                    )
+                    .await,
+            ));
+        }
+    };
+
+    let mut entries: Vec<CustomPropertyValue> = properties
         .iter()
         .map(|(key, val)| CustomPropertyValue {
             property_name: key.clone(),
@@ -255,6 +278,22 @@ async fn patch_custom_properties(
             ))),
         })
         .collect();
+
+    for current in existing {
+        if let Some(name) = current.property_name
+            && !properties.contains_key(&name)
+        {
+            entries.push(CustomPropertyValue {
+                property_name: name,
+                value: None,
+            });
+        }
+    }
+
+    if entries.is_empty() {
+        return Ok(false);
+    }
+
     let params = ReposCustomPropertiesForReposCreateOrUpdateRepositoryValuesParams {
         owner: owner.to_owned(),
         repo: repo.to_owned(),
@@ -262,20 +301,20 @@ async fn patch_custom_properties(
             properties: entries,
         },
     };
-    if let Err(err) = client
+    match client
         .rest()
         .repos_custom_properties_for_repos_create_or_update_repository_values(params)
         .send()
         .await
     {
-        return Err(ForgeError::GitHub(
+        Ok(_) => Ok(true),
+        Err(err) => Err(ForgeError::GitHub(
             client
                 .map_rest_error(
                     "repos_custom_properties_for_repos_create_or_update_repository_values",
                     err,
                 )
                 .await,
-        ));
+        )),
     }
-    Ok(())
 }

@@ -199,12 +199,9 @@ fn parse_upload_pack_refs(body: &[u8], secret: &str) -> Result<RemoteRefSnapshot
     match iter.next() {
         Some(PktLine::Payload(line))
             if line.strip_suffix(b"\n").unwrap_or(&line) == b"# service=git-upload-pack" => {}
-        other => {
+        _ => {
             return Err(GitError::Protocol {
-                message: redact(
-                    &format!("unexpected git-upload-pack header: {other:?}"),
-                    secret,
-                ),
+                message: "unexpected git-upload-pack header".to_owned(),
             });
         }
     }
