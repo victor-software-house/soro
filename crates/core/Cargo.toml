@@ -17,9 +17,36 @@ rustdoc-args = ["--cap-lints", "warn"]
 [features]
 default = []
 
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
 [dependencies]
-bok = { workspace = true, features = ["enum-str"] }
+blake3.workspace = true
+bok = { workspace = true, features = [
+  "builder",
+  "defaults-toml",
+  "enum-str",
+  "partial",
+  "std",
+  "with",
+] }
+ctl-input = { workspace = true, features = [
+  "json",
+  "jsonc",
+  "source-context",
+  "toml",
+  "yaml",
+] }
+globset.workspace = true
+serde.workspace = true
 thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+ctl-fixture.workspace = true
+insta = { workspace = true, features = ["yaml"] }
+rstest.workspace = true
 
 [lints]
 workspace = true

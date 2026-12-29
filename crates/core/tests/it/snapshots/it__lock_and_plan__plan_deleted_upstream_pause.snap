@@ -1,0 +1,10 @@
+---
+source: crates/core/tests/it/lock_and_plan.rs
+expression: gone_plan
+---
+repo_key: demo
+next_status: upstream-deleted
+actions:
+  - action: pause-deleted-upstream
+    repo_id: ~
+    url: "https://github.com/acme/demo.git"

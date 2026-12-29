@@ -1,0 +1,11 @@
+schema = 1
+
+[repos.core-lib]
+upstream = "https://github.com/acme/core-lib.git"
+path = "lib"
+group = "core"
+tags = ["kernel"]
+checkout = "bare"
+
+[repos.core-lib.mirror]
+name_pattern = "custom.{repo}"

@@ -1,0 +1,12 @@
+schema: 1
+tasks:
+  shell_task:
+    cmd: git status -sb
+  argv_task:
+    cmd:
+      - git
+      - status
+      - -sb
+repos:
+  demo:
+    upstream: https://github.com/acme/demo.git

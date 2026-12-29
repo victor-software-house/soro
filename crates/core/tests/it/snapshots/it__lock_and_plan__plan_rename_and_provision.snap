@@ -1,0 +1,27 @@
+---
+source: crates/core/tests/it/lock_and_plan.rs
+expression: rename_plan
+---
+repo_key: demo
+next_status: active
+actions:
+  - action: follow-rename
+    repo_id: 777
+    old_url: "https://github.com/acme/old-name.git"
+    new_url: "https://github.com/acme/new-name.git"
+  - action: provision-mirror
+    mirror_repo: acme-mirrors/demo
+    create_repo: true
+    actions_change: disable
+    patch_properties: true
+  - action: create-ref
+    ref_name: refs/heads/main
+    new_oid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  - action: create-ref
+    ref_name: refs/tags/v1.0.0
+    new_oid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  - action: sync-release
+    tag: v1.0.0
+    create_release: true
+    missing_assets:
+      - demo.tar.gz

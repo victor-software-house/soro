@@ -1,53 +1,42 @@
-//! Core model, catalog schema, lockfile, and sync planner for `soro`.
+//! Core model, catalog schema, lockfile, target filters, and sync planner for
+//! `soro`.
 //!
 //! `soro-core` stays free of async runtimes, HTTP, Git, and daemon crates.
-//! Callers can parse catalogs, resolve imports, and plan syncs in memory.
+//! Callers can parse catalogs, resolve imports, filter targets, write
+//! `catalog.lock`, and plan mirror syncs in memory.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod error;
+pub mod expr;
+pub mod loader;
+pub mod lock;
+pub mod model;
+pub mod pattern;
+pub mod plan;
 
-use bok::EnumStr;
-
-pub use crate::error::CoreError;
-
-/// Checkout mode for a repository declared in a `soro` catalog.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, EnumStr)]
-#[bok(rename_all = "kebab-case")]
-pub enum CheckoutMode {
-    /// Standalone Git working tree checkout.
-    #[default]
-    Clone,
-    /// Git submodule tracked in `.gitmodules`.
-    Submodule,
-    /// Bare Git object cache with no working tree.
-    Bare,
-    /// Remote mirror only with no local checkout.
-    Remote,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{CheckoutMode, CoreError};
-
-    #[test]
-    fn checkout_mode_round_trips() {
-        assert_eq!(CheckoutMode::default(), CheckoutMode::Clone, "default mode");
-        assert_eq!(
-            CheckoutMode::Submodule.as_str(),
-            "submodule",
-            "kebab-case wire form"
-        );
-        let parsed: CheckoutMode = "remote".parse().expect("valid checkout mode");
-        assert_eq!(parsed, CheckoutMode::Remote, "parsed mode matches");
-    }
-
-    #[test]
-    fn core_error_exposes_stable_code() {
-        let err = CoreError::InvalidManifest {
-            path: "catalog.yaml".to_owned(),
-            reason: "missing schema".to_owned(),
-        };
-        assert_eq!(err.code(), "soro.core.invalid_manifest", "stable code");
-    }
-}
+pub use crate::{
+    error::CoreError,
+    expr::{TargetExpr, TargetSubject},
+    loader::{
+        CATALOG_STEM, ResolvedCatalog, ResolvedRepo, discover_catalog, load_catalog,
+        parse_catalog_str,
+    },
+    lock::{
+        CatalogLock, LOCK_SCHEMA_VERSION, LockedRelease, LockedReleases, LockedRepo, LockedTags,
+        ProvisionedMirror, ReleaseSummary, RepoLockStatus, TagSummary, hash_properties,
+    },
+    model::{
+        ActionsPolicy, CATALOG_SCHEMA_VERSION, CatalogConfig, CatalogFile, CheckoutMode,
+        ConcurrencyConfig, DaemonConfig, DeletedRefPolicy, DivergedBranchPolicy, ForkLink,
+        HooksConfig, LockRefsMode, MirrorConfig, MirrorOverride, MirrorPolicy,
+        MirrorPolicyOverride, MirrorVisibility, MovedTagPolicy, ReleaseMirrorConfig,
+        ReleaseMirrorOverride, RepoEntry, TaskCommand, TaskDef, TimeoutConfig,
+        UpstreamDeletedPolicy,
+    },
+    pattern::{GlobMatcher, MirrorNameContext, MirrorNameTemplate},
+    plan::{
+        ActionsChange, MirrorProbe, PlanInput, ReconcileMode, RepoSyncPlan, SyncAction,
+        UpstreamProbe, plan_repo_sync,
+    },
+};

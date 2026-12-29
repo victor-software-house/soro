@@ -1,0 +1,29 @@
+[catalog]
+dir = "."
+sync_gitignore = true
+
+[concurrency]
+network = 0
+per_host = 6
+local = 0
+
+[timeouts]
+http = 30
+transfer = 0
+task = 300
+
+[mirror]
+name_pattern = "{name}"
+branches = ["$default"]
+tags = ["**"]
+
+[releases]
+enabled = false
+limit = 10
+assets = ["*"]
+max_asset_bytes = 2147483648
+
+[daemon]
+refresh_secs = 300
+idle_secs = 900
+max_frame_bytes = 16777216

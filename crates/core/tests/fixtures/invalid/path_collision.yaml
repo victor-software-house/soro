@@ -1,0 +1,8 @@
+schema: 1
+repos:
+  first:
+    upstream: https://github.com/acme/first.git
+    path: shared/dir
+  second:
+    upstream: https://github.com/acme/second.git
+    path: shared/./dir

@@ -1,0 +1,26 @@
+schema: 1
+catalog:
+  dir: repos
+  checkout: submodule
+mirror:
+  org: acme-mirrors
+  name_pattern: "hub.{name}"
+  branches: ["$default", "release/**"]
+  releases:
+    enabled: true
+    limit: 5
+targets:
+  core: "(kernel || packages) && !archived"
+tasks:
+  status:
+    desc: Check git status
+    cmd: git status -sb
+    parallel: true
+repos:
+  demo:
+    upstream: https://github.com/acme/demo.git
+    group: core
+    tags: [kernel, rust]
+  legacy:
+    upstream: https://github.com/acme/legacy.git
+    tags: [kernel, archived]
