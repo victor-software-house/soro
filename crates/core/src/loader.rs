@@ -258,7 +258,15 @@ impl LoadState {
             .ok()
             .filter(|rel| !rel.as_os_str().is_empty())
             .map(Path::to_path_buf)
-            .or_else(|| (checkout == CheckoutMode::Remote).then(|| PathBuf::from(key)))
+            .or_else(|| {
+                (checkout == CheckoutMode::Remote).then(|| {
+                    normalize_path(&self.out.root_dir.join(key))
+                        .strip_prefix(&self.out.root_dir)
+                        .ok()
+                        .filter(|rel| !rel.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                })?
+            })
             .ok_or_else(|| CoreError::InvalidManifest {
                 path: source_file.display().to_string(),
                 reason: format!("repo `{key}` checkout path `{raw_rel}` escapes the catalog root"),
