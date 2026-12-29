@@ -35,10 +35,11 @@ A catalog file sets:
 
 - `schema: 1`
 - `imports`: ordered child catalog paths resolved from the importing file, with cycle checks and unique keys.
-- `catalog`: defaults for `dir`, `checkout` (`clone | submodule | bare | remote`), `concurrency`, `lock_refs` (`summary | full`), and `sync_gitignore`.
-- `mirror`: `org`, `name_pattern` (`{name}`, `{repo}`, `{owner}`, `{group}`, `{catalog}`), `visibility`, `actions` (`disabled | enabled | inherit`), `custom_properties`, `branches` globs (default `["$default"]`), `tags` globs, `releases`, and `policy` (`on_diverged_branch`, `on_deleted_ref`, `on_moved_tag`, `on_upstream_deleted`).
+- `catalog`: defaults for `dir`, `checkout` (`clone | submodule | bare | remote`), `concurrency`, `timeouts` (`http`, `transfer`), `lock_refs` (`summary | full`), and `sync_gitignore`.
+- `mirror`: `org`, `name_pattern` (`{name}`, `{repo}`, `{owner}`, `{group}`, `{catalog}`), `visibility`, `actions` (`disabled | enabled | inherit`), `custom_properties`, `branches` globs (default `["$default"]`), `tags` globs, `releases` (`enabled`, `limit`, `assets`, `max_asset_bytes`), and `policy` (`on_diverged_branch`, `on_deleted_ref`, `on_moved_tag`, `on_upstream_deleted`).
+- `daemon`: `refresh_secs`, `idle_secs`, and `max_frame_bytes`.
 - `targets`: named boolean `tags_expr` filters (`&&`, `||`, `!`, parentheses) over tags, groups, and paths.
-- `tasks`: named commands with `desc`, `cmd`, `env`, `shell`, `target`, `parallel`, and `ignore_missing`.
+- `tasks`: named commands with `desc`, `cmd`, `env`, `shell`, `target`, `parallel`, `timeout`, and `ignore_missing`.
 - `hooks`: commands for `post_clone`, `post_sync`, `pre_commit`, and `pre_push`.
 - `repos`: sorted map (`BTreeMap`) of entries with `upstream`, `url`, `path`, `group`, `tags`, `checkout`, `pin` (`latest` default), `sync` (`true` default), `mirror` overrides, and optional `fork` link (`repo`, `path`).
 
@@ -119,7 +120,8 @@ Every limit has a tested default, a config override, and a disable path where sa
 | Network concurrency | `clamp(cores * 2, 6, 16)` | `catalog.concurrency.network`, `--jobs`, `SORO_JOBS` | n/a (`>= 1`) |
 | Per-host concurrency | `6` | `catalog.concurrency.per_host` | `0` (uncapped) |
 | Local concurrency | `available_parallelism()` | `catalog.concurrency.local` | n/a (`>= 1`) |
-| HTTP request timeout | `30s` | `catalog.timeouts.http` | `0` (none) |
+| HTTP connect and idle-read timeout | `30s` | `catalog.timeouts.http` | `0` (none) |
+| Pack and release transfer timeout | `300s` | `catalog.timeouts.transfer` | `0` (none) |
 | Task/hook timeout | `300s` | `tasks.<name>.timeout`, `--timeout` | `0` (none) |
 | Release asset size cap | `2 GiB` | `mirror.releases.max_asset_bytes` | `0` (uncapped) |
 | Daemon refresh interval | `300s` | `daemon.refresh_secs` | `0` (on-demand only) |

@@ -44,7 +44,7 @@ Named `targets` and `--tags-expr` MUST parse `&&`, `||`, `!`, and parentheses ov
 ### Requirement: Fixed `catalog.lock` layout
 
 `catalog.lock` MUST write sorted `BTreeMap` entries with `schema`, `repo_id`, `upstream`, `default_branch`, `checkout_rev`, `branches`, `provisioned`, and `status`.
-`tags` and `releases` MUST default to `{ count, digest }` summaries and allow opt-in `full` maps.
+`tags` MUST default to `{ count, digest }` and `releases` MUST default to `{ count, latest_tag, digest }`, with opt-in `full` maps for both.
 
 #### Scenario: Summary mode versus full mode
 
@@ -54,9 +54,14 @@ Named `targets` and `--tags-expr` MUST parse `&&`, `||`, `!`, and parentheses ov
 ### Requirement: Pure sync planner
 
 `soro-core::plan` MUST build typed `SyncPlan` steps from manifest rules, lock state, and live refs without I/O.
-Default rules MUST archive diverged branches and moved tags under `diverged/<ref>/<stamp>` and keep deleted refs.
+Default rules MUST archive diverged branches and moved tags under `diverged/<ref>/<stamp>` once per commit hash and keep deleted refs.
 
 #### Scenario: Force-push with archive rule
 
-- **WHEN** a mirror tip is not an ancestor of upstream and `on_diverged_branch` is `archive`
-- **THEN** the planner keeps the mirror branch as is and emits `ArchiveDiverged` for `diverged/<branch>/<stamp>`
+- **WHEN** a mirror tip is not an ancestor of upstream, `on_diverged_branch` is `archive`, and no `diverged/<branch>/*` ref already points to the upstream tip
+- **THEN** the planner keeps the mirror branch intact and emits one `ArchiveDiverged` action for `diverged/<branch>/<stamp>`
+
+#### Scenario: Already archived divergence is skipped
+
+- **WHEN** a mirror tip is diverged from upstream and a `diverged/<branch>/*` ref already points to that same upstream tip
+- **THEN** the planner emits no duplicate `ArchiveDiverged` action on later sync runs

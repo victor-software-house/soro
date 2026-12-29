@@ -40,7 +40,7 @@ Checks MUST cover schema validity, lock drift, `.gitmodules` parity, dirty trees
 #### Scenario: Pre-push hook catches stale mirror
 
 - **WHEN** a `pre_push` hook runs `soro sync --check` and an upstream branch is ahead
-- **THEN** `soro check` emits a `MirrorBehind` finding and exits non-zero
+- **THEN** `soro sync --check` emits a `MirrorBehind` finding and exits non-zero
 
 ### Requirement: Optional `forkctl` lag check
 

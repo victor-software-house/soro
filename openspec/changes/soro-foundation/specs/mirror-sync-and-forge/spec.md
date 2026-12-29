@@ -15,13 +15,18 @@ Each probe MUST fetch `databaseId`, `nameWithOwner`, default branch, tracked ref
 ### Requirement: Rename and delete tracking by `repo_id`
 
 `soro-forge` MUST save each GitHub repo's fixed `repo_id` in `catalog.lock`.
-On 404, it MUST look up `repo_id` to follow renames automatically.
-If `repo_id` is gone, it MUST pause sync as `upstream-deleted` and keep the mirror.
+On every probe, it MUST check `databaseId` against locked `repo_id` and `nameWithOwner` against the locked URL.
+A changed name with matching `repo_id` MUST follow the rename; a `repo_id` mismatch or 404 MUST query `repo_id` and never sync from a different repo.
 
 #### Scenario: Upstream repo renamed
 
 - **WHEN** an upstream moves to a new owner or name with the same `repo_id`
-- **THEN** `soro-forge` updates the URL in `catalog.lock` and continues additive sync
+- **THEN** `soro-forge` sees the changed `nameWithOwner`, updates the URL in `catalog.lock`, and continues additive sync
+
+#### Scenario: Upstream repo identity mismatch
+
+- **WHEN** a probed `owner/name` returns a `databaseId` that differs from the locked `repo_id`
+- **THEN** `soro-forge` refuses to sync from the mismatched repo, looks up the locked `repo_id`, and either follows its moved URL or pauses as `upstream-deleted`
 
 #### Scenario: Upstream repo deleted
 
