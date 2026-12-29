@@ -37,6 +37,22 @@ fn checkout_dirty_handles_nested_ignores_dir_only_negation_and_branch_errors() {
     write_test_file(&repo_dir.join("keep.log"), "last rule wins\n");
     write_test_file(&repo_dir.join("root-only.tmp"), "ignored\n");
     write_test_file(&repo_dir.join("sub/nested.tmp"), "ignored\n");
+    write_test_file(
+        &repo_dir.join("app/[id]/.gitignore"),
+        &fixture!("nested.gitignore").text(),
+    );
+    write_test_file(&repo_dir.join("app/[id]/page.gen"), "generated\n");
+    write_test_file(
+        &repo_dir.join(".git/info/attributes"),
+        &fixture!("sample.gitattributes").text(),
+    );
+    write_test_file(
+        &repo_dir.join(".git/info/exclude"),
+        &format!(
+            "{}app/[id]/.gitignore\n",
+            fixture!("exclude.gitignore").text()
+        ),
+    );
 
     assert!(
         !is_worktree_dirty(&repo_dir).expect("dirty check runs"),

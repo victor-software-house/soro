@@ -1,14 +1,14 @@
-//! Worktree, index, symlink, submodule, and ignore checks.
+//! Worktree, index, symlink, submodule, ignore, and attribute checks.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    env, fs,
     path::{Path, PathBuf},
 };
 
 use ctl_git::gix::{
     self, ObjectId,
-    index::entry::{Mode as IndexMode, Stage},
+    index::entry::{Mode as IndexMode, Stage, Stat},
     objs::{self, Kind as ObjKind, tree::EntryKind},
 };
 use soro_core::GlobMatcher;
@@ -30,10 +30,48 @@ enum IndexSlot {
     Commit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileModeCheck {
+    Enforce,
+    Ignore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryTarget {
+    File,
+    Dir,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttrPolicy {
+    Binary,
+    NormalizeCrlf,
+    ExternalFilter,
+}
+
+struct TrackedEntry {
+    slot: IndexSlot,
+    oid: ObjectId,
+    stat: Stat,
+}
+
+struct IgnoreRule {
+    matcher: GlobMatcher,
+    negated: bool,
+    dir_only: bool,
+}
+
+struct AttrRule {
+    matcher: GlobMatcher,
+    policy: AttrPolicy,
+}
+
 /// Checks if `repo` has staged, edited, missing, or untracked files.
 ///
-/// Honors `core.excludesFile`, `info/exclude`, nested `.gitignore` files,
-/// `core.fileMode`, and `core.autocrlf`, while skipping submodule folders.
+/// Honors global ignores (`core.excludesFile` or `git/ignore`),
+/// `info/exclude`, nested `.gitignore`, `.gitattributes` (`text`, `eol`,
+/// `binary`, `filter=`), `core.fileMode`, and `core.autocrlf`, while skipping
+/// submodule folders.
 pub(super) fn check_repo_dirty(repo: &gix::Repository) -> Result<bool, GitError> {
     let Some(work_dir) = (!repo.is_bare()).then(|| repo.workdir()).flatten() else {
         return Ok(false);
@@ -56,20 +94,35 @@ pub(super) fn check_repo_dirty(repo: &gix::Repository) -> Result<bool, GitError>
         if slot == IndexSlot::Commit {
             gitlinks.insert(rel);
         } else {
-            tracked_files.insert(rel, (slot, entry.id));
+            tracked_files.insert(
+                rel,
+                TrackedEntry {
+                    slot,
+                    oid: entry.id,
+                    stat: entry.stat,
+                },
+            );
         }
     }
 
     if has_staged_changes(repo, &all_index)? {
         Ok(true)
     } else {
-        let check_file_mode = repo
+        let mode_check = if repo
             .config_snapshot()
             .boolean("core.fileMode")
-            .unwrap_or(cfg!(unix));
+            .unwrap_or(cfg!(unix))
+        {
+            FileModeCheck::Enforce
+        } else {
+            FileModeCheck::Ignore
+        };
         let normalize_crlf = autocrlf_enabled(repo);
-        let mut ignore_rules = load_base_ignore_rules(repo)?;
-        let mut seen_tracked = 0_usize;
+        let mut state = WalkState {
+            ignore_rules: load_base_ignore_rules(repo),
+            attr_rules: load_base_attr_rules(repo),
+            seen_tracked: 0,
+        };
 
         let dirty_walk = walk_worktree(
             &WalkContext {
@@ -77,51 +130,59 @@ pub(super) fn check_repo_dirty(repo: &gix::Repository) -> Result<bool, GitError>
                 work_dir,
                 tracked_files: &tracked_files,
                 gitlinks: &gitlinks,
-                check_file_mode,
+                mode_check,
                 normalize_crlf,
             },
             work_dir,
-            &mut ignore_rules,
-            &mut seen_tracked,
+            &mut state,
         )?;
 
-        Ok(dirty_walk || seen_tracked != tracked_files.len())
+        Ok(dirty_walk || state.seen_tracked != tracked_files.len())
     }
 }
 
 struct WalkContext<'a> {
     repo: &'a gix::Repository,
     work_dir: &'a Path,
-    tracked_files: &'a BTreeMap<PathBuf, (IndexSlot, ObjectId)>,
+    tracked_files: &'a BTreeMap<PathBuf, TrackedEntry>,
     gitlinks: &'a BTreeSet<PathBuf>,
-    check_file_mode: bool,
+    mode_check: FileModeCheck,
     normalize_crlf: bool,
+}
+
+struct WalkState {
+    ignore_rules: Vec<IgnoreRule>,
+    attr_rules: Vec<AttrRule>,
+    seen_tracked: usize,
 }
 
 fn walk_worktree(
     ctx: &WalkContext<'_>,
     dir: &Path,
-    rules: &mut Vec<IgnoreRule>,
-    seen_tracked: &mut usize,
+    state: &mut WalkState,
 ) -> Result<bool, GitError> {
-    let saved_len = rules.len();
+    let saved_ignores = state.ignore_rules.len();
+    let saved_attrs = state.attr_rules.len();
     let rel_dir = dir
         .strip_prefix(ctx.work_dir)
         .map_or_else(|_| PathBuf::new(), Path::to_path_buf);
     if let Ok(text) = fs::read_to_string(dir.join(".gitignore")) {
-        append_ignore_rules(&text, &rel_dir, rules)?;
+        append_ignore_rules(&text, &rel_dir, &mut state.ignore_rules);
+    }
+    if let Ok(text) = fs::read_to_string(dir.join(".gitattributes")) {
+        append_attr_rules(&text, &rel_dir, &mut state.attr_rules);
     }
 
-    let result = walk_dir_entries(ctx, dir, rules, seen_tracked);
-    rules.truncate(saved_len);
+    let result = walk_dir_entries(ctx, dir, state);
+    state.ignore_rules.truncate(saved_ignores);
+    state.attr_rules.truncate(saved_attrs);
     result
 }
 
 fn walk_dir_entries(
     ctx: &WalkContext<'_>,
     dir: &Path,
-    rules: &mut Vec<IgnoreRule>,
-    seen_tracked: &mut usize,
+    state: &mut WalkState,
 ) -> Result<bool, GitError> {
     let entries = fs::read_dir(dir).map_err(|source| GitError::Io {
         path: dir.to_path_buf(),
@@ -146,24 +207,27 @@ fn walk_dir_entries(
             path: path.clone(),
             source,
         })?;
-        let file_type = meta.file_type();
-        if file_type.is_dir() {
-            let has_tracked = ctx.tracked_files.keys().any(|key| key.starts_with(&rel));
-            if !has_tracked && is_path_ignored(rules, &rel, EntryTarget::Dir) {
+        if meta.file_type().is_dir() {
+            let has_tracked = ctx
+                .tracked_files
+                .range(rel.clone()..)
+                .next()
+                .is_some_and(|(key, _)| key.starts_with(&rel));
+            if !has_tracked && is_path_ignored(&state.ignore_rules, &rel, EntryTarget::Dir) {
                 continue;
             }
-            if walk_worktree(ctx, &path, rules, seen_tracked)? {
+            if walk_worktree(ctx, &path, state)? {
                 return Ok(true);
             }
             continue;
         }
-        let disk_kind = classify_disk_entry(&meta);
-        if let Some(&(expected_slot, expected_oid)) = ctx.tracked_files.get(&rel) {
-            *seen_tracked += 1;
-            if entry_differs(ctx, &rel, disk_kind, expected_slot, expected_oid)? {
+        let disk_entry = classify_disk_entry(&meta);
+        if let Some(tracked) = ctx.tracked_files.get(&rel) {
+            state.seen_tracked += 1;
+            if entry_differs(ctx, &state.attr_rules, &rel, &meta, disk_entry, tracked)? {
                 return Ok(true);
             }
-        } else if !is_path_ignored(rules, &rel, EntryTarget::File) {
+        } else if !is_path_ignored(&state.ignore_rules, &rel, EntryTarget::File) {
             return Ok(true);
         }
     }
@@ -172,45 +236,96 @@ fn walk_dir_entries(
 
 fn entry_differs(
     ctx: &WalkContext<'_>,
+    attr_rules: &[AttrRule],
     rel: &Path,
-    disk_kind: DiskEntry,
-    expected_slot: IndexSlot,
-    expected_oid: ObjectId,
+    meta: &fs::Metadata,
+    disk_entry: DiskEntry,
+    tracked: &TrackedEntry,
 ) -> Result<bool, GitError> {
-    if !mode_matches(disk_kind, expected_slot, ctx.check_file_mode) {
+    if !mode_matches(disk_entry, tracked.slot, ctx.mode_check) {
         return Ok(true);
     }
     let abs = ctx.work_dir.join(rel);
-    let raw_bytes = match disk_kind {
+    match disk_entry {
         DiskEntry::Symlink => {
             let target =
                 fs::read_link(&abs).map_err(|source| GitError::Io { path: abs, source })?;
-            target.as_os_str().as_encoded_bytes().to_vec()
+            let actual = hash_blob(ctx.repo, target.as_os_str().as_encoded_bytes(), tracked.oid)?;
+            Ok(actual != tracked.oid)
         }
         DiskEntry::File | DiskEntry::Executable => {
-            let data = fs::read(&abs).map_err(|source| GitError::Io { path: abs, source })?;
-            if ctx.normalize_crlf && !data.contains(&0) {
-                normalize_crlf_bytes(&data)
-            } else {
-                data
-            }
+            file_blob_differs(ctx, attr_rules, rel, &abs, meta, tracked)
         }
-    };
-    let actual_oid = objs::compute_hash(ctx.repo.object_hash(), ObjKind::Blob, &raw_bytes)
-        .map_err(|err| GitError::Object {
-            oid: expected_oid.to_string(),
-            reason: err.to_string(),
-        })?;
-    Ok(actual_oid != expected_oid)
+    }
 }
 
-fn mode_matches(disk: DiskEntry, slot: IndexSlot, check_file_mode: bool) -> bool {
+fn file_blob_differs(
+    ctx: &WalkContext<'_>,
+    attr_rules: &[AttrRule],
+    rel: &Path,
+    abs: &Path,
+    meta: &fs::Metadata,
+    tracked: &TrackedEntry,
+) -> Result<bool, GitError> {
+    let data = fs::read(abs).map_err(|source| GitError::Io {
+        path: abs.to_path_buf(),
+        source,
+    })?;
+    if hash_blob(ctx.repo, &data, tracked.oid)? == tracked.oid {
+        return Ok(false);
+    }
+    match resolve_attr_policy(attr_rules, rel) {
+        Some(AttrPolicy::Binary) => Ok(true),
+        Some(AttrPolicy::ExternalFilter) => Ok(!stat_cache_matches(meta, &tracked.stat)),
+        Some(AttrPolicy::NormalizeCrlf) => {
+            if data.contains(&0) {
+                Ok(true)
+            } else {
+                let normalized = normalize_crlf_bytes(&data);
+                Ok(hash_blob(ctx.repo, &normalized, tracked.oid)? != tracked.oid)
+            }
+        }
+        None => {
+            if ctx.normalize_crlf && !data.contains(&0) {
+                let normalized = normalize_crlf_bytes(&data);
+                Ok(hash_blob(ctx.repo, &normalized, tracked.oid)? != tracked.oid)
+            } else {
+                Ok(true)
+            }
+        }
+    }
+}
+
+fn hash_blob(
+    repo: &gix::Repository,
+    bytes: &[u8],
+    expected_oid: ObjectId,
+) -> Result<ObjectId, GitError> {
+    objs::compute_hash(repo.object_hash(), ObjKind::Blob, bytes).map_err(|err| GitError::Object {
+        oid: expected_oid.to_string(),
+        reason: err.to_string(),
+    })
+}
+
+fn stat_cache_matches(meta: &fs::Metadata, stat: &Stat) -> bool {
+    let size_matches = stat.size > 0 && meta.len() == u64::from(stat.size);
+    #[cfg(unix)]
+    let mtime_matches = {
+        use std::os::unix::fs::MetadataExt as _;
+        stat.mtime.secs > 0 && u32::try_from(meta.mtime()).ok() == Some(stat.mtime.secs)
+    };
+    #[cfg(not(unix))]
+    let mtime_matches = true;
+    size_matches && mtime_matches
+}
+
+fn mode_matches(disk: DiskEntry, slot: IndexSlot, mode_check: FileModeCheck) -> bool {
     match (disk, slot) {
         (DiskEntry::Symlink, IndexSlot::Symlink)
         | (DiskEntry::File, IndexSlot::File)
         | (DiskEntry::Executable, IndexSlot::Executable) => true,
         (DiskEntry::File, IndexSlot::Executable) | (DiskEntry::Executable, IndexSlot::File) => {
-            !check_file_mode
+            mode_check == FileModeCheck::Ignore
         }
         _ => false,
     }
@@ -333,43 +448,69 @@ fn index_mode_to_slot(mode: IndexMode) -> IndexSlot {
     .unwrap_or(IndexSlot::File)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EntryTarget {
-    File,
-    Dir,
-}
-
-struct IgnoreRule {
-    matcher: GlobMatcher,
-    negated: bool,
-    dir_only: bool,
-}
-
-fn load_base_ignore_rules(repo: &gix::Repository) -> Result<Vec<IgnoreRule>, GitError> {
+fn load_base_ignore_rules(repo: &gix::Repository) -> Vec<IgnoreRule> {
     let mut rules = Vec::new();
-    if let Some(raw_global) = repo.config_snapshot().string("core.excludesFile") {
-        let path = PathBuf::from(String::from_utf8_lossy(raw_global.as_ref()).as_ref());
-        if let Ok(text) = fs::read_to_string(&path) {
-            append_ignore_rules(&text, Path::new(""), &mut rules)?;
-        }
+    if let Some(global_path) = resolve_global_excludes_path(repo)
+        && let Ok(text) = fs::read_to_string(&global_path)
+    {
+        append_ignore_rules(&text, Path::new(""), &mut rules);
     }
     let info_exclude = repo.git_dir().join("info/exclude");
     if let Ok(text) = fs::read_to_string(&info_exclude) {
-        append_ignore_rules(&text, Path::new(""), &mut rules)?;
+        append_ignore_rules(&text, Path::new(""), &mut rules);
     }
-    Ok(rules)
+    rules
 }
 
-fn append_ignore_rules(
-    text: &str,
-    base_dir: &Path,
-    out: &mut Vec<IgnoreRule>,
-) -> Result<(), GitError> {
-    let base_prefix = if base_dir.as_os_str().is_empty() {
-        String::new()
-    } else {
-        format!("{}/", base_dir.to_string_lossy().replace('\\', "/"))
-    };
+fn resolve_global_excludes_path(repo: &gix::Repository) -> Option<PathBuf> {
+    if let Some(raw_global) = repo.config_snapshot().string("core.excludesFile") {
+        let raw = String::from_utf8_lossy(raw_global.as_ref()).into_owned();
+        if raw.is_empty() {
+            return None;
+        }
+        return Some(expand_home_tilde(&raw));
+    }
+    env::var_os("XDG_CONFIG_HOME")
+        .filter(|val| !val.is_empty())
+        .map(|xdg| PathBuf::from(xdg).join("git/ignore"))
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/git/ignore")))
+}
+
+fn expand_home_tilde(raw: &str) -> PathBuf {
+    match (raw.strip_prefix("~/"), env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(raw),
+    }
+}
+
+fn load_base_attr_rules(repo: &gix::Repository) -> Vec<AttrRule> {
+    let mut rules = Vec::new();
+    let info_attrs = repo.git_dir().join("info/attributes");
+    if let Ok(text) = fs::read_to_string(&info_attrs) {
+        append_attr_rules(&text, Path::new(""), &mut rules);
+    }
+    rules
+}
+
+fn escape_glob_prefix(base_dir: &Path) -> String {
+    if base_dir.as_os_str().is_empty() {
+        return String::new();
+    }
+    let mut escaped = String::new();
+    for ch in base_dir.to_string_lossy().replace('\\', "/").chars() {
+        if matches!(ch, '*' | '?' | '[' | ']' | '{' | '}' | '!') {
+            escaped.push('[');
+            escaped.push(ch);
+            escaped.push(']');
+        } else {
+            escaped.push(ch);
+        }
+    }
+    format!("{escaped}/")
+}
+
+fn append_ignore_rules(text: &str, base_dir: &Path, out: &mut Vec<IgnoreRule>) {
+    let base_prefix = escape_glob_prefix(base_dir);
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -384,35 +525,87 @@ fn append_ignore_rules(
             continue;
         }
         let patterns = expand_ignore_patterns(&base_prefix, cleaned);
-        let matcher =
-            GlobMatcher::compile(patterns.iter().map(String::as_str), None).map_err(|err| {
-                GitError::Protocol {
-                    message: format!("compile gitignore pattern `{cleaned}`: {err}"),
-                }
-            })?;
+        let Ok(matcher) = GlobMatcher::compile(patterns.iter().map(String::as_str), None) else {
+            continue;
+        };
         out.push(IgnoreRule {
             matcher,
             negated,
             dir_only,
         });
     }
-    Ok(())
 }
 
-fn expand_ignore_patterns(base_prefix: &str, cleaned: &str) -> Vec<String> {
-    if let Some(anchored) = cleaned.strip_prefix('/') {
-        vec![format!("{base_prefix}{anchored}")]
-    } else if cleaned.contains('/') {
-        vec![format!("{base_prefix}{cleaned}")]
-    } else {
-        vec![
-            format!("{base_prefix}{cleaned}"),
-            format!("{base_prefix}**/{cleaned}"),
-        ]
+fn append_attr_rules(text: &str, base_dir: &Path, out: &mut Vec<AttrRule>) {
+    let base_prefix = escape_glob_prefix(base_dir);
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(pattern) = parts.next() else {
+            continue;
+        };
+        let Some(policy) = parse_attr_policy(parts) else {
+            continue;
+        };
+        let patterns = expand_ignore_patterns(&base_prefix, pattern);
+        let Ok(matcher) = GlobMatcher::compile(patterns.iter().map(String::as_str), None) else {
+            continue;
+        };
+        out.push(AttrRule { matcher, policy });
     }
 }
 
+fn parse_attr_policy<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<AttrPolicy> {
+    let mut policy = None;
+    for token in tokens {
+        match token {
+            "binary" | "-text" => policy = Some(AttrPolicy::Binary),
+            "text" | "text=auto" | "eol=crlf" => policy = Some(AttrPolicy::NormalizeCrlf),
+            other if other.starts_with("filter=") && other.len() > "filter=".len() => {
+                policy = Some(AttrPolicy::ExternalFilter);
+            }
+            _ => {}
+        }
+    }
+    policy
+}
+
+fn resolve_attr_policy(rules: &[AttrRule], rel: &Path) -> Option<AttrPolicy> {
+    let normalized = rel.to_string_lossy().replace('\\', "/");
+    let mut found = None;
+    for rule in rules {
+        if rule.matcher.is_match(&normalized) {
+            found = Some(rule.policy);
+        }
+    }
+    found
+}
+
+fn expand_ignore_patterns(base_prefix: &str, cleaned: &str) -> Vec<String> {
+    cleaned.strip_prefix('/').map_or_else(
+        || {
+            if cleaned.contains('/') {
+                vec![format!("{base_prefix}{cleaned}")]
+            } else {
+                vec![
+                    format!("{base_prefix}{cleaned}"),
+                    format!("{base_prefix}**/{cleaned}"),
+                ]
+            }
+        },
+        |anchored| vec![format!("{base_prefix}{anchored}")],
+    )
+}
+
 fn is_path_ignored(rules: &[IgnoreRule], rel: &Path, target: EntryTarget) -> bool {
+    if let Some(parent) = rel.parent().filter(|dir| !dir.as_os_str().is_empty())
+        && is_path_ignored(rules, parent, EntryTarget::Dir)
+    {
+        return true;
+    }
     let normalized = rel.to_string_lossy().replace('\\', "/");
     let mut ignored = false;
     for rule in rules {

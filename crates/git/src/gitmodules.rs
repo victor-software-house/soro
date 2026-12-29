@@ -337,24 +337,36 @@ fn encode_config_field(text: &str) -> Result<String, GitError> {
 fn decode_config_field(source_path: &Path, raw: &str) -> Result<String, GitError> {
     let mut out = String::with_capacity(raw.len());
     let mut in_quotes = false;
+    let mut last_significant_len = 0_usize;
     let mut chars = raw.chars();
     while let Some(ch) = chars.next() {
         match ch {
-            '"' => in_quotes = !in_quotes,
-            '\\' => match chars.next() {
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some('t') => out.push('\t'),
-                Some(other) => out.push(other),
-                None => {
-                    return Err(GitError::Submodule {
-                        path: source_path.to_path_buf(),
-                        reason: "trailing backslash in gitmodules value".to_owned(),
-                    });
+            '"' => {
+                in_quotes = !in_quotes;
+                last_significant_len = out.len();
+            }
+            '\\' => {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => out.push(other),
+                    None => {
+                        return Err(GitError::Submodule {
+                            path: source_path.to_path_buf(),
+                            reason: "trailing backslash in gitmodules value".to_owned(),
+                        });
+                    }
                 }
-            },
+                last_significant_len = out.len();
+            }
             '#' | ';' if !in_quotes => break,
-            other => out.push(other),
+            other => {
+                out.push(other);
+                if in_quotes || !other.is_whitespace() {
+                    last_significant_len = out.len();
+                }
+            }
         }
     }
     if in_quotes {
@@ -363,7 +375,8 @@ fn decode_config_field(source_path: &Path, raw: &str) -> Result<String, GitError
             reason: format!("unclosed quote in gitmodules value `{raw}`"),
         });
     }
-    Ok(out.trim_end().to_owned())
+    out.truncate(last_significant_len);
+    Ok(out)
 }
 
 fn reject_control_chars(value: &str) -> Result<(), GitError> {
