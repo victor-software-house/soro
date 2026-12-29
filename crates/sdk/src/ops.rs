@@ -716,9 +716,19 @@ fn persist_gitmodules_preserving_failed(
                         .filter(|entry| !catalog.repos.contains_key(&entry.name))
                 });
             if let Some(prev_entry) = previous {
-                entries
-                    .entry(prev_entry.path.clone())
-                    .or_insert_with(|| prev_entry.clone());
+                if let Some(occupant) = entries.get(&prev_entry.path) {
+                    return Err(SdkError::Io {
+                        path: gm_path,
+                        source: IoError::new(
+                            ErrorKind::AlreadyExists,
+                            format!(
+                                "cannot preserve failed submodule `{key}` at `{}`: path is occupied by `{}`",
+                                prev_entry.path, occupant.name
+                            ),
+                        ),
+                    });
+                }
+                entries.insert(prev_entry.path.clone(), prev_entry.clone());
             }
         }
     }

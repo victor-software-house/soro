@@ -4,3 +4,6 @@
 [submodule "bad_b"]
 	path = repos/slot-b
 	url = https://github.com/acme/old-bad-b.git
+[submodule "legacy-name"]
+	path = repos/legacy_mod
+	url = https://github.com/acme/legacy-mod.git

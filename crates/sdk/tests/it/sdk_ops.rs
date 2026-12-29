@@ -467,14 +467,15 @@ mod phase6_hardening_tests {
         CatalogLock, LockedReleases, LockedRepo, LockedTags, RepoLockStatus, load_catalog,
     };
     use soro_sdk::{
-        CatalogFinding, ChildSpec, EnvPolicy, FindingSeverity, RepoFilter, SyncRequest,
+        CatalogFinding, ChildSpec, EnvPolicy, FindingSeverity, RepoFilter, SdkError, SyncRequest,
         check_pre_push_freshness, check_pre_push_freshness_with_cached, lockfile_path,
         probe_live_branch_tips, read_lockfile, run_child_bounded, sync_catalog,
         write_lockfile_atomic,
     };
 
     use crate::common::{
-        read_text, stage_mixed_sync_and_probe_workspace, stage_swapped_submodule_failure_workspace,
+        read_text, stage_conflicting_submodule_swap_workspace,
+        stage_mixed_sync_and_probe_workspace, stage_swapped_submodule_failure_workspace,
         temp_workspace,
     };
 
@@ -713,7 +714,12 @@ mod phase6_hardening_tests {
         let gm_text = read_text(&dir.path().join(".gitmodules"));
         let parsed = soro_git::parse_gitmodules(&dir.path().join(".gitmodules"), &gm_text)
             .expect("parses preserved gitmodules");
-        assert_eq!(parsed.len(), 2, "both prior submodule entries preserved");
+        assert_eq!(
+            parsed.len(),
+            4,
+            "persists good submodule, both swapped entries, and legacy path entry"
+        );
+        assert_eq!(parsed["repos/good"].name, "good");
         assert_eq!(parsed["repos/slot-a"].name, "bad_a");
         assert_eq!(
             parsed["repos/slot-a"].url,
@@ -723,6 +729,57 @@ mod phase6_hardening_tests {
         assert_eq!(
             parsed["repos/slot-b"].url,
             "https://github.com/acme/old-bad-b.git"
+        );
+        assert_eq!(parsed["repos/legacy_mod"].name, "legacy-name");
+        assert_eq!(
+            parsed["repos/legacy_mod"].url,
+            "https://github.com/acme/legacy-mod.git"
+        );
+    }
+
+    #[tokio::test]
+    async fn conflicting_submodule_swap_reports_error_and_keeps_gitmodules_intact() {
+        let dir = stage_conflicting_submodule_swap_workspace();
+        let gm_path = dir.path().join(".gitmodules");
+        let before = read_text(&gm_path);
+        let catalog =
+            load_catalog(&dir.path().join("catalog.yaml")).expect("loads conflict catalog");
+
+        let err = sync_catalog(
+            &catalog,
+            &SyncRequest {
+                filter: RepoFilter::default(),
+                dry_run: false,
+                locked: false,
+                run_hooks: false,
+            },
+        )
+        .await
+        .expect_err("failed submodule colliding with succeeded path errors");
+        assert_eq!(
+            err.code(),
+            "soro.sdk.sync_partial_failure",
+            "returns partial failure error"
+        );
+        let failures = match err {
+            SdkError::SyncPartialFailure { failures } => failures,
+            other => Vec::from([other.to_string()]),
+        };
+        assert_eq!(
+            failures.last().map(String::as_str),
+            Some(
+                format!(
+                    ".gitmodules: io error at {}: cannot preserve failed submodule `bad_a` at `repos/slot-a`: path is occupied by `good`",
+                    gm_path.display()
+                )
+                .as_str()
+            ),
+            "surfaces path conflict instead of silently dropping prior entry"
+        );
+        assert_eq!(
+            read_text(&gm_path),
+            before,
+            "leaves .gitmodules untouched on path conflict"
         );
     }
 }
