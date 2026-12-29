@@ -120,7 +120,8 @@ pub(super) fn check_repo_dirty(repo: &gix::Repository) -> Result<bool, GitError>
         let normalize_crlf = autocrlf_enabled(repo);
         let mut state = WalkState {
             ignore_rules: load_base_ignore_rules(repo),
-            attr_rules: load_base_attr_rules(repo),
+            attr_rules: load_global_attr_rules(repo),
+            info_attr_rules: load_info_attr_rules(repo),
             seen_tracked: 0,
         };
 
@@ -153,6 +154,7 @@ struct WalkContext<'a> {
 struct WalkState {
     ignore_rules: Vec<IgnoreRule>,
     attr_rules: Vec<AttrRule>,
+    info_attr_rules: Vec<AttrRule>,
     seen_tracked: usize,
 }
 
@@ -224,7 +226,15 @@ fn walk_dir_entries(
         let disk_entry = classify_disk_entry(&meta);
         if let Some(tracked) = ctx.tracked_files.get(&rel) {
             state.seen_tracked += 1;
-            if entry_differs(ctx, &state.attr_rules, &rel, &meta, disk_entry, tracked)? {
+            if entry_differs(
+                ctx,
+                &state.attr_rules,
+                &state.info_attr_rules,
+                &rel,
+                &meta,
+                disk_entry,
+                tracked,
+            )? {
                 return Ok(true);
             }
         } else if !is_path_ignored(&state.ignore_rules, &rel, EntryTarget::File) {
@@ -237,6 +247,7 @@ fn walk_dir_entries(
 fn entry_differs(
     ctx: &WalkContext<'_>,
     attr_rules: &[AttrRule],
+    info_attr_rules: &[AttrRule],
     rel: &Path,
     meta: &fs::Metadata,
     disk_entry: DiskEntry,
@@ -254,19 +265,22 @@ fn entry_differs(
             Ok(actual != tracked.oid)
         }
         DiskEntry::File | DiskEntry::Executable => {
-            file_blob_differs(ctx, attr_rules, rel, &abs, meta, tracked)
+            let policy = resolve_attr_policy(attr_rules, info_attr_rules, rel);
+            file_blob_differs(ctx, policy, &abs, meta, tracked)
         }
     }
 }
 
 fn file_blob_differs(
     ctx: &WalkContext<'_>,
-    attr_rules: &[AttrRule],
-    rel: &Path,
+    policy: Option<AttrPolicy>,
     abs: &Path,
     meta: &fs::Metadata,
     tracked: &TrackedEntry,
 ) -> Result<bool, GitError> {
+    if policy == Some(AttrPolicy::ExternalFilter) && stat_cache_matches(meta, &tracked.stat) {
+        return Ok(false);
+    }
     let data = fs::read(abs).map_err(|source| GitError::Io {
         path: abs.to_path_buf(),
         source,
@@ -274,9 +288,8 @@ fn file_blob_differs(
     if hash_blob(ctx.repo, &data, tracked.oid)? == tracked.oid {
         return Ok(false);
     }
-    match resolve_attr_policy(attr_rules, rel) {
-        Some(AttrPolicy::Binary) => Ok(true),
-        Some(AttrPolicy::ExternalFilter) => Ok(!stat_cache_matches(meta, &tracked.stat)),
+    match policy {
+        Some(AttrPolicy::Binary | AttrPolicy::ExternalFilter) => Ok(true),
         Some(AttrPolicy::NormalizeCrlf) => {
             if data.contains(&0) {
                 Ok(true)
@@ -308,15 +321,21 @@ fn hash_blob(
 }
 
 fn stat_cache_matches(meta: &fs::Metadata, stat: &Stat) -> bool {
-    let size_matches = stat.size > 0 && meta.len() == u64::from(stat.size);
+    let low_size = meta.len() & u64::from(u32::MAX);
+    let size_matches = stat.size > 0 && low_size == u64::from(stat.size);
     #[cfg(unix)]
-    let mtime_matches = {
+    let unix_matches = {
         use std::os::unix::fs::MetadataExt as _;
-        stat.mtime.secs > 0 && u32::try_from(meta.mtime()).ok() == Some(stat.mtime.secs)
+        let secs_ok =
+            stat.mtime.secs > 0 && u32::try_from(meta.mtime()).ok() == Some(stat.mtime.secs);
+        let nsecs_ok = stat.mtime.nsecs == 0
+            || u32::try_from(meta.mtime_nsec()).ok() == Some(stat.mtime.nsecs);
+        let ino_ok = stat.ino == 0 || u32::try_from(meta.ino()).ok() == Some(stat.ino);
+        secs_ok && nsecs_ok && ino_ok
     };
     #[cfg(not(unix))]
-    let mtime_matches = true;
-    size_matches && mtime_matches
+    let unix_matches = false;
+    size_matches && unix_matches
 }
 
 fn mode_matches(disk: DiskEntry, slot: IndexSlot, mode_check: FileModeCheck) -> bool {
@@ -483,7 +502,17 @@ fn expand_home_tilde(raw: &str) -> PathBuf {
     }
 }
 
-fn load_base_attr_rules(repo: &gix::Repository) -> Vec<AttrRule> {
+fn load_global_attr_rules(repo: &gix::Repository) -> Vec<AttrRule> {
+    let mut rules = Vec::new();
+    if let Some(global_path) = resolve_global_attributes_path(repo)
+        && let Ok(text) = fs::read_to_string(&global_path)
+    {
+        append_attr_rules(&text, Path::new(""), &mut rules);
+    }
+    rules
+}
+
+fn load_info_attr_rules(repo: &gix::Repository) -> Vec<AttrRule> {
     let mut rules = Vec::new();
     let info_attrs = repo.git_dir().join("info/attributes");
     if let Ok(text) = fs::read_to_string(&info_attrs) {
@@ -492,13 +521,31 @@ fn load_base_attr_rules(repo: &gix::Repository) -> Vec<AttrRule> {
     rules
 }
 
+fn resolve_global_attributes_path(repo: &gix::Repository) -> Option<PathBuf> {
+    if let Some(raw_global) = repo.config_snapshot().string("core.attributesFile") {
+        let raw = String::from_utf8_lossy(raw_global.as_ref()).into_owned();
+        if raw.is_empty() {
+            return None;
+        }
+        return Some(expand_home_tilde(&raw));
+    }
+    env::var_os("XDG_CONFIG_HOME")
+        .filter(|val| !val.is_empty())
+        .map(|xdg| PathBuf::from(xdg).join("git/attributes"))
+        .or_else(|| {
+            env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/git/attributes"))
+        })
+}
+
 fn escape_glob_prefix(base_dir: &Path) -> String {
     if base_dir.as_os_str().is_empty() {
         return String::new();
     }
     let mut escaped = String::new();
     for ch in base_dir.to_string_lossy().replace('\\', "/").chars() {
-        if matches!(ch, '*' | '?' | '[' | ']' | '{' | '}' | '!') {
+        if ch == '!' {
+            escaped.push_str("{!}");
+        } else if matches!(ch, '*' | '?' | '[' | ']' | '{' | '}') {
             escaped.push('[');
             escaped.push(ch);
             escaped.push(']');
@@ -559,24 +606,32 @@ fn append_attr_rules(text: &str, base_dir: &Path, out: &mut Vec<AttrRule>) {
 }
 
 fn parse_attr_policy<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<AttrPolicy> {
-    let mut policy = None;
+    let mut text_policy = None;
+    let mut has_filter = false;
     for token in tokens {
         match token {
-            "binary" | "-text" => policy = Some(AttrPolicy::Binary),
-            "text" | "text=auto" | "eol=crlf" => policy = Some(AttrPolicy::NormalizeCrlf),
+            "binary" | "-text" => text_policy = Some(AttrPolicy::Binary),
+            "text" | "text=auto" | "eol=crlf" | "eol=lf" => {
+                text_policy = Some(AttrPolicy::NormalizeCrlf);
+            }
+            "-filter" | "!filter" => has_filter = false,
             other if other.starts_with("filter=") && other.len() > "filter=".len() => {
-                policy = Some(AttrPolicy::ExternalFilter);
+                has_filter = true;
             }
             _ => {}
         }
     }
-    policy
+    if has_filter { Some(AttrPolicy::ExternalFilter) } else { text_policy }
 }
 
-fn resolve_attr_policy(rules: &[AttrRule], rel: &Path) -> Option<AttrPolicy> {
+fn resolve_attr_policy(
+    rules: &[AttrRule],
+    info_rules: &[AttrRule],
+    rel: &Path,
+) -> Option<AttrPolicy> {
     let normalized = rel.to_string_lossy().replace('\\', "/");
     let mut found = None;
-    for rule in rules {
+    for rule in rules.iter().chain(info_rules.iter()) {
         if rule.matcher.is_match(&normalized) {
             found = Some(rule.policy);
         }

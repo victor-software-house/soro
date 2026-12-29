@@ -11,10 +11,12 @@ use soro_git::gix::{
 };
 use tempfile::{TempDir, tempdir};
 
+#[expect(clippy::expect_used, reason = "integration test helper")]
 pub(crate) fn temp_workspace() -> TempDir {
     tempdir().expect("tempdir created")
 }
 
+#[expect(clippy::expect_used, reason = "integration test helper")]
 pub(crate) fn write_test_file(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("creates parent directory");
@@ -22,14 +24,17 @@ pub(crate) fn write_test_file(path: &Path, content: &str) {
     fs::write(path, content).expect("writes test file");
 }
 
+#[expect(clippy::expect_used, reason = "integration test helper")]
 pub(crate) fn remove_test_dir(path: &Path) {
     fs::remove_dir_all(path).expect("removes test directory");
 }
 
+#[expect(clippy::expect_used, reason = "integration test helper")]
 pub(crate) fn remove_test_file(path: &Path) {
     fs::remove_file(path).expect("removes test file");
 }
 
+#[expect(clippy::expect_used, reason = "integration test helper")]
 pub(crate) fn write_commit(
     repo: &gix::Repository,
     parent: Option<ObjectId>,

@@ -48,10 +48,7 @@ fn checkout_dirty_handles_nested_ignores_dir_only_negation_and_branch_errors() {
     );
     write_test_file(
         &repo_dir.join(".git/info/exclude"),
-        &format!(
-            "{}app/[id]/.gitignore\n",
-            fixture!("exclude.gitignore").text()
-        ),
+        &format!("{}**/.gitignore\n", fixture!("exclude.gitignore").text()),
     );
 
     assert!(
@@ -76,6 +73,27 @@ fn checkout_dirty_handles_nested_ignores_dir_only_negation_and_branch_errors() {
         head_commit_hex(&repo_dir).expect("reads populated HEAD"),
         Some(commit.to_string()),
         "populated HEAD returns commit hex"
+    );
+}
+
+#[rstest]
+fn checkout_rejects_branch_mismatch_and_invalid_inputs() {
+    let dir = temp_workspace();
+    let repo_dir = dir.path().join("repo");
+    let _ = prepare_checkout(
+        &CheckoutSpec::builder()
+            .target_dir(&repo_dir)
+            .remote_url("https://github.com/acme/demo.git")
+            .mode(CheckoutMode::Clone)
+            .branch("main")
+            .build(),
+    )
+    .expect("initializes clone");
+    let repo = gix::open(&repo_dir).expect("opens repo");
+    let commit = write_commit(&repo, None, "root commit");
+    write_test_file(
+        &repo_dir.join(".git/refs/heads/main"),
+        &format!("{commit}\n"),
     );
 
     let mismatch = prepare_checkout(

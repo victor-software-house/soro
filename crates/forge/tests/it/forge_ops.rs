@@ -73,6 +73,7 @@ mod github_tests {
         repeat_n(ch, 40).collect()
     }
 
+    #[expect(clippy::expect_used, reason = "integration test helper")]
     fn test_client(server: &MockServer) -> (GitHubClient, AllowedHosts) {
         let allowed = AllowedHosts::new(["github.com", "127.0.0.1"]).allow_insecure_loopback_http();
         let config = GitHubConfig::builder()
@@ -86,13 +87,7 @@ mod github_tests {
         (client, allowed)
     }
 
-    #[tokio::test]
-    async fn batched_probe_handles_found_mismatch_rename_and_delete() {
-        let server = MockServer::start().await;
-        let (client, _) = test_client(&server);
-        let main_sha = sha('a');
-        let tag_sha = sha('b');
-
+    async fn mount_batched_probe_mocks(server: &MockServer, main_sha: &str, tag_sha: &str) {
         Mock::given(method("POST"))
             .and(path("/graphql"))
             .and(body_string_contains("old-name"))
@@ -136,7 +131,7 @@ mod github_tests {
                     { "type": "NOT_FOUND", "message": "Could not resolve old-name" }
                 ]
             })))
-            .mount(&server)
+            .mount(server)
             .await;
 
         Mock::given(method("POST"))
@@ -154,7 +149,7 @@ mod github_tests {
                     }
                 }
             })))
-            .mount(&server)
+            .mount(server)
             .await;
 
         Mock::given(method("GET"))
@@ -163,7 +158,7 @@ mod github_tests {
                 "id": 777,
                 "full_name": "acme/new-name"
             })))
-            .mount(&server)
+            .mount(server)
             .await;
 
         Mock::given(method("POST"))
@@ -181,14 +176,21 @@ mod github_tests {
                     }
                 }
             })))
-            .mount(&server)
+            .mount(server)
             .await;
 
         Mock::given(method("GET"))
             .and(path("/repositories/888"))
             .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
-            .mount(&server)
+            .mount(server)
             .await;
+    }
+
+    #[tokio::test]
+    async fn batched_probe_handles_found_mismatch_rename_and_delete() {
+        let server = MockServer::start().await;
+        let (client, _) = test_client(&server);
+        mount_batched_probe_mocks(&server, &sha('a'), &sha('b')).await;
 
         let targets = vec![
             GitHubProbeTarget::builder()
@@ -375,6 +377,12 @@ mod github_tests {
             vec!["protect-main".to_owned()],
             "one active ruleset"
         );
+    }
+
+    #[tokio::test]
+    async fn syncs_filtered_releases_and_aborts_streaming_overflow() {
+        let server = MockServer::start().await;
+        let (client, allowed) = test_client(&server);
 
         Mock::given(method("POST"))
             .and(path("/repos/acme-mirrors/demo/releases"))
@@ -470,6 +478,13 @@ mod github_tests {
             vec!["huge.tar.gz".to_owned()],
             "oversize asset skipped"
         );
+    }
+
+    #[tokio::test]
+    async fn sync_release_aborts_when_stream_exceeds_size_cap() {
+        let server = MockServer::start().await;
+        let (client, allowed) = test_client(&server);
+        let matcher = GlobMatcher::compile(["*.tar.gz"], None).expect("compiles asset matcher");
 
         Mock::given(method("GET"))
             .and(path("/downloads/stream-overflow.tar.gz"))

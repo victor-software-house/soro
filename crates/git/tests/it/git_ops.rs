@@ -12,12 +12,8 @@ use soro_git::{
 
 use crate::common::{broken_gitmodules, temp_workspace, write_commit, write_test_file};
 
-#[rstest]
-fn gitmodules_round_trips_detects_drift_and_syncs_atomically() {
-    let dir = temp_workspace();
-    let path = dir.path().join(".gitmodules");
-
-    let expected = BTreeMap::from([
+fn sample_gitmodules() -> BTreeMap<String, GitmodulesEntry> {
+    BTreeMap::from([
         (
             "repos/alpha".to_owned(),
             GitmodulesEntry {
@@ -38,12 +34,23 @@ fn gitmodules_round_trips_detects_drift_and_syncs_atomically() {
                 extra: BTreeMap::new(),
             },
         ),
-    ]);
+    ])
+}
 
-    let changed = sync_gitmodules_file(&path, &expected).expect("initial write succeeds");
-    assert!(changed, "first write reports changed");
-    let unchanged = sync_gitmodules_file(&path, &expected).expect("idempotent write succeeds");
-    assert!(!unchanged, "second identical write reports no change");
+#[rstest]
+fn gitmodules_syncs_atomically_and_rejects_corrupt_input() {
+    let dir = temp_workspace();
+    let path = dir.path().join(".gitmodules");
+    let expected = sample_gitmodules();
+
+    assert!(
+        sync_gitmodules_file(&path, &expected).expect("initial write succeeds"),
+        "first write reports changed"
+    );
+    assert!(
+        !sync_gitmodules_file(&path, &expected).expect("idempotent write succeeds"),
+        "second identical write reports no change"
+    );
 
     let mut without_extra = expected.clone();
     without_extra
@@ -51,10 +58,8 @@ fn gitmodules_round_trips_detects_drift_and_syncs_atomically() {
         .expect("alpha present")
         .extra
         .clear();
-    let preserved_unchanged =
-        sync_gitmodules_file(&path, &without_extra).expect("preserves existing extra keys");
     assert!(
-        !preserved_unchanged,
+        !sync_gitmodules_file(&path, &without_extra).expect("preserves existing extra keys"),
         "existing extra key preserved without rewriting"
     );
 
@@ -65,8 +70,49 @@ fn gitmodules_round_trips_detects_drift_and_syncs_atomically() {
         check_gitmodules_parity(&expected, &parsed).is_empty(),
         "no drift after sync"
     );
+    assert!(
+        !render_gitmodules(expected.values())
+            .expect("render succeeds")
+            .is_empty(),
+        "render produces non-empty content"
+    );
 
-    let mut mutated = parsed;
+    let injected = GitmodulesEntry {
+        name: "bad\rsection".to_owned(),
+        path: "repos/bad".to_owned(),
+        url: "https://github.com/acme/bad.git".to_owned(),
+        branch: None,
+        extra: BTreeMap::new(),
+    };
+    assert_eq!(
+        render_gitmodules([&injected])
+            .expect_err("control chars rejected")
+            .code(),
+        "soro.git.submodule",
+        "control char rejection code"
+    );
+    assert_eq!(
+        parse_gitmodules(&path, &broken_gitmodules())
+            .expect_err("missing url fails")
+            .code(),
+        "soro.git.submodule",
+        "missing url code"
+    );
+    let broken_path = dir.path().join("broken.gitmodules");
+    write_test_file(&broken_path, &broken_gitmodules());
+    assert_eq!(
+        sync_gitmodules_file(&broken_path, &expected)
+            .expect_err("corrupt .gitmodules must not be overwritten")
+            .code(),
+        "soro.git.submodule",
+        "corrupt file error"
+    );
+}
+
+#[rstest]
+fn gitmodules_detects_url_branch_missing_and_extra_drift() {
+    let expected = sample_gitmodules();
+    let mut mutated = expected.clone();
     mutated.remove("repos/beta");
     mutated
         .get_mut("repos/alpha")
@@ -113,36 +159,10 @@ fn gitmodules_round_trips_detects_drift_and_syncs_atomically() {
         ],
         "detects url, branch, missing, and extra drift"
     );
-
-    let rendered = render_gitmodules(expected.values()).expect("render succeeds");
-    assert!(!rendered.is_empty(), "render produces non-empty content");
-
-    let injected = GitmodulesEntry {
-        name: "bad\rsection".to_owned(),
-        path: "repos/bad".to_owned(),
-        url: "https://github.com/acme/bad.git".to_owned(),
-        branch: None,
-        extra: BTreeMap::new(),
-    };
-    let inject_err = render_gitmodules([&injected]).expect_err("control chars rejected");
-    assert_eq!(
-        inject_err.code(),
-        "soro.git.submodule",
-        "control char rejection code"
-    );
-
-    let bad = parse_gitmodules(&path, &broken_gitmodules()).expect_err("missing url fails");
-    assert_eq!(bad.code(), "soro.git.submodule", "missing url code");
-
-    let broken_path = dir.path().join("broken.gitmodules");
-    write_test_file(&broken_path, &broken_gitmodules());
-    let sync_err = sync_gitmodules_file(&broken_path, &expected)
-        .expect_err("corrupt .gitmodules must not be overwritten");
-    assert_eq!(sync_err.code(), "soro.git.submodule", "corrupt file error");
 }
 
 #[rstest]
-fn local_gix_ancestry_and_checkout_modes_protect_dirty_trees() {
+fn bare_checkout_and_local_gix_ancestry_checks_work() {
     let dir = temp_workspace();
     let bare_dir = dir.path().join("bare.git");
 
@@ -204,7 +224,13 @@ fn local_gix_ancestry_and_checkout_modes_protect_dirty_trees() {
         is_ancestor(&bare_dir, &c1.to_string(), &c1.to_string()).expect("self ancestry"),
         "commit is its own ancestor"
     );
+    let bad_oid = is_ancestor(&bare_dir, "not-hex", &c1.to_string()).expect_err("bad oid fails");
+    assert_eq!(bad_oid.code(), "soro.git.object", "bad oid code");
+}
 
+#[rstest]
+fn clone_and_remote_checkouts_protect_dirty_trees() {
+    let dir = temp_workspace();
     let remote_outcome = prepare_checkout(
         &CheckoutSpec::builder()
             .target_dir(dir.path().join("unused").as_path())
@@ -267,6 +293,21 @@ fn local_gix_ancestry_and_checkout_modes_protect_dirty_trees() {
             .contains("https://github.com/acme/demo-renamed.git"),
         "origin URL updated on existing clean repo"
     );
+}
+
+#[rstest]
+fn clone_checkout_respects_excludes_and_rejects_dirty_worktree() {
+    let dir = temp_workspace();
+    let clone_dir = dir.path().join("clone");
+    let _ = prepare_checkout(
+        &CheckoutSpec::builder()
+            .target_dir(&clone_dir)
+            .remote_url("https://github.com/acme/demo-renamed.git")
+            .mode(CheckoutMode::Clone)
+            .branch("trunk")
+            .build(),
+    )
+    .expect("clone init succeeds");
 
     write_test_file(&clone_dir.join(".gitignore"), "ignored.log\n");
     write_test_file(&clone_dir.join("ignored.log"), "build output\n");
@@ -317,9 +358,6 @@ fn local_gix_ancestry_and_checkout_modes_protect_dirty_trees() {
         "soro.git.dirty_worktree",
         "dirty tree code"
     );
-
-    let bad_oid = is_ancestor(&bare_dir, "not-hex", &c1.to_string()).expect_err("bad oid fails");
-    assert_eq!(bad_oid.code(), "soro.git.object", "bad oid code");
     let _ = GitError::DirtyWorktree { path: clone_dir }.code();
 }
 
@@ -442,15 +480,7 @@ mod smart_http {
         );
     }
 
-    #[tokio::test]
-    async fn executes_create_delete_and_lease_conflict_actions() {
-        let server = MockServer::start().await;
-        let dir = temp_workspace();
-        let repo_path = dir.path().join("repo.git");
-        let repo = gix::init_bare(&repo_path).expect("init bare");
-        let commit_oid = write_commit(&repo, None, "mirror commit");
-        let commit_hex = commit_oid.to_string();
-
+    async fn mount_receive_pack_mocks(server: &MockServer, commit_hex: &str) {
         let mut advertise = Vec::new();
         advertise.extend_from_slice(&pkt("# service=git-receive-pack\n"));
         advertise.extend_from_slice(b"0000");
@@ -473,21 +503,31 @@ mod smart_http {
             .and(path("/acme-mirrors/demo.git/info/refs"))
             .and(query_param("service", "git-receive-pack"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(advertise))
-            .mount(&server)
+            .mount(server)
             .await;
 
         Mock::given(method("POST"))
             .and(path("/acme-mirrors/demo.git/git-receive-pack"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(ok_push))
             .up_to_n_times(1)
-            .mount(&server)
+            .mount(server)
             .await;
 
         Mock::given(method("POST"))
             .and(path("/acme-mirrors/demo.git/git-receive-pack"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(ok_delete))
-            .mount(&server)
+            .mount(server)
             .await;
+    }
+
+    #[tokio::test]
+    async fn executes_create_delete_and_lease_conflict_actions() {
+        let server = MockServer::start().await;
+        let dir = temp_workspace();
+        let repo_path = dir.path().join("repo.git");
+        let repo = gix::init_bare(&repo_path).expect("init bare");
+        let commit_hex = write_commit(&repo, None, "mirror commit").to_string();
+        mount_receive_pack_mocks(&server, &commit_hex).await;
 
         let remote = format!("{}/acme-mirrors/demo.git", server.uri());
         let allowed = AllowedHosts::new(["127.0.0.1"]).allow_insecure_loopback_http();
@@ -510,7 +550,6 @@ mod smart_http {
                 },
             )
             .expect("create push succeeds");
-
             let deleted = execute_ref_action(
                 &ctx,
                 &SyncAction::PruneRef {
@@ -519,7 +558,6 @@ mod smart_http {
                 },
             )
             .expect("prune delete succeeds");
-
             let lease_err = execute_ref_action(
                 &ctx,
                 &SyncAction::PruneRef {
@@ -528,7 +566,6 @@ mod smart_http {
                 },
             )
             .expect_err("wrong lease rejected");
-
             let skipped = execute_ref_action(
                 &ctx,
                 &SyncAction::PreserveDeleted {

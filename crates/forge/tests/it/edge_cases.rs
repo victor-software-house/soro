@@ -16,6 +16,7 @@ mod github_edge_cases {
         matchers::{body_string_contains, method, path, query_param},
     };
 
+    #[expect(clippy::expect_used, reason = "integration test helper")]
     fn test_client(server: &MockServer, api_suffix: &str) -> (GitHubClient, AllowedHosts) {
         let allowed = AllowedHosts::new(["github.com", "127.0.0.1"]).allow_insecure_loopback_http();
         let config = GitHubConfig::builder()
@@ -116,6 +117,12 @@ mod github_edge_cases {
             "soro.forge.github",
             "missing cursor decode code"
         );
+    }
+
+    #[tokio::test]
+    async fn graphql_release_asset_pagination_collects_all_pages() {
+        let server = MockServer::start().await;
+        let (client, _) = test_client(&server, "");
 
         Mock::given(method("POST"))
             .and(path("/graphql"))
@@ -266,6 +273,13 @@ mod github_edge_cases {
             vec!["a.bin".to_owned()],
             "uploaded"
         );
+    }
+
+    #[tokio::test]
+    async fn release_sync_reports_redirect_404_and_empty_property_cases() {
+        let server = MockServer::start().await;
+        let (client, allowed) = test_client(&server, "/api/v3");
+        let matcher = GlobMatcher::compile(["*.bin"], None).expect("matcher");
 
         Mock::given(method("GET"))
             .and(path("/dl/bad-redirect.bin"))
