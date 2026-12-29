@@ -58,6 +58,7 @@ fn glob_matcher_expands_default_and_handles_negation(
 #[case::negated_tag("!rust", false)]
 #[case::group_selector("group:core && path:repos/*", true)]
 #[case::name_selector("name:demo* && tag:kernel", true)]
+#[case::negated_char_class("name:[!a]*", true)]
 #[case::false_branch("packages || archived", false)]
 fn evaluates_target_expressions(#[case] expr_src: &str, #[case] expected: bool) {
     let expr = TargetExpr::parse(expr_src).expect("expression parses");
@@ -78,14 +79,91 @@ fn evaluates_target_expressions(#[case] expr_src: &str, #[case] expected: bool) 
 #[rstest]
 #[case::empty("")]
 #[case::single_amp("a & b")]
+#[case::single_pipe("a | b")]
 #[case::unclosed("(a || b")]
 #[case::unknown_selector("owner:acme")]
+#[case::empty_selector("tag:")]
 #[case::trailing_token("a b")]
+#[case::dangling_not("!")]
+#[case::unexpected_and("&& a")]
+#[case::unexpected_rparen(")")]
 fn rejects_invalid_target_expressions(#[case] expr_src: &str) {
     let err = TargetExpr::parse(expr_src).expect_err("invalid expression rejected");
     assert_eq!(
         err.code(),
         "soro.core.invalid_expression",
         "invalid expression code"
+    );
+}
+
+#[rstest]
+fn rejects_deeply_nested_expressions_and_bad_globs() {
+    let deep_parens = format!("{}a{}", "(".repeat(80), ")".repeat(80));
+    let paren_err = TargetExpr::parse(&deep_parens).expect_err("deep parens rejected");
+    assert_eq!(
+        paren_err.code(),
+        "soro.core.invalid_expression",
+        "deep parens error code"
+    );
+
+    let deep_not = format!("{}a", "!".repeat(80));
+    let not_err = TargetExpr::parse(&deep_not).expect_err("deep negation rejected");
+    assert_eq!(
+        not_err.code(),
+        "soro.core.invalid_expression",
+        "deep not error code"
+    );
+
+    let bad_glob = TargetExpr::parse("name:[unclosed").expect_err("bad glob rejected");
+    assert_eq!(
+        bad_glob.code(),
+        "soro.core.invalid_glob",
+        "invalid glob code"
+    );
+
+    let empty_glob = GlobMatcher::compile([""], None).expect_err("empty glob rejected");
+    assert_eq!(
+        empty_glob.code(),
+        "soro.core.invalid_glob",
+        "empty glob error code"
+    );
+}
+
+#[rstest]
+fn glob_matcher_escapes_default_branch_and_matches_slash_tags() {
+    let literal_default =
+        GlobMatcher::compile(["$default"], Some("release{1}")).expect("escaped default compiles");
+    assert!(
+        literal_default.is_match("release{1}"),
+        "escaped default matches literal braces"
+    );
+    assert!(
+        !literal_default.is_match("release1"),
+        "escaped default does not treat braces as alternation"
+    );
+
+    let default_tags = GlobMatcher::compile(["**"], None).expect("default tag glob compiles");
+    assert!(
+        default_tags.is_match("pkg/v1.0.0"),
+        "default ** tag filter matches slash-containing tags"
+    );
+    assert!(
+        default_tags.is_match("v1.0.0"),
+        "default ** tag filter matches flat tags"
+    );
+
+    let no_group_tpl = MirrorNameTemplate::parse("{group}.{name}").expect("template parses");
+    assert_eq!(no_group_tpl.as_str(), "{group}.{name}", "raw accessor");
+    let ctx = MirrorNameContext::builder()
+        .name("demo")
+        .repo("demo")
+        .owner("acme")
+        .catalog("ws")
+        .build();
+    let group_err = no_group_tpl.expand(&ctx).expect_err("missing group fails");
+    assert_eq!(
+        group_err.code(),
+        "soro.core.invalid_pattern",
+        "missing group pattern code"
     );
 }

@@ -211,11 +211,11 @@ impl GlobMatcher {
                 let Some(branch) = default_branch else {
                     continue;
                 };
-                branch
+                globset::escape(branch)
             } else {
-                body
+                body.to_owned()
             };
-            let glob = GlobBuilder::new(expanded)
+            let glob = GlobBuilder::new(&expanded)
                 .literal_separator(true)
                 .build()
                 .map_err(|err| CoreError::InvalidGlob {

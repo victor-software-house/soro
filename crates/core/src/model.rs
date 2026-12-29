@@ -1,9 +1,12 @@
 //! Declarative catalog schema, defaults, and overlay types for `soro`.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use bok::{Defaults, EnumStr, Partial, With};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, SeqAccess, Visitor},
+};
 
 /// Current schema version for catalog files.
 pub const CATALOG_SCHEMA_VERSION: u32 = 1;
@@ -288,6 +291,63 @@ pub struct DaemonConfig {
     pub max_frame_bytes: usize,
 }
 
+/// Command specification for a task: either a shell command string or an
+/// explicit argv vector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskCommand {
+    /// Single command string executed via a shell.
+    Shell(String),
+    /// Explicit program and argument list executed without a shell.
+    Argv(Vec<String>),
+}
+
+impl Default for TaskCommand {
+    fn default() -> Self {
+        Self::Shell(String::new())
+    }
+}
+
+impl Serialize for TaskCommand {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Shell(cmd) => serializer.serialize_str(cmd),
+            Self::Argv(argv) => argv.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TaskCommand {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TaskCommandVisitor;
+
+        impl<'de> Visitor<'de> for TaskCommandVisitor {
+            type Value = TaskCommand;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a command string or list of argv strings")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(TaskCommand::Shell(v.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(TaskCommand::Shell(v))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut argv = Vec::new();
+                while let Some(arg) = seq.next_element::<String>()? {
+                    argv.push(arg);
+                }
+                Ok(TaskCommand::Argv(argv))
+            }
+        }
+
+        deserializer.deserialize_any(TaskCommandVisitor)
+    }
+}
+
 /// Named task definition under `tasks:`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -295,7 +355,7 @@ pub struct TaskDef {
     /// Short human description shown in task listings.
     pub desc: Option<String>,
     /// Command string or argv list executed in each selected repo.
-    pub cmd: String,
+    pub cmd: TaskCommand,
     /// Extra environment variables passed to the command.
     pub env: BTreeMap<String, String>,
     /// Optional shell wrapper (for example `sh` or `nu`).

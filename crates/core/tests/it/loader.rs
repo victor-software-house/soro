@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use ctl_fixture::{fixture, fixtures, suite};
 use rstest::rstest;
 use soro_core::{
-    CheckoutMode, ConcurrencyConfig, MirrorConfig, discover_catalog, load_catalog,
+    CheckoutMode, ConcurrencyConfig, MirrorConfig, TaskCommand, discover_catalog, load_catalog,
     parse_catalog_str,
 };
 
@@ -156,5 +156,57 @@ fn adaptive_concurrency_and_custom_property_defaults() {
         props.get("mirror").map(String::as_str),
         Some("true"),
         "mirror=true defaults on"
+    );
+    assert_eq!(
+        MirrorConfig::default().tags,
+        vec!["**".to_owned()],
+        "default tag filter matches slash-containing tags"
+    );
+}
+
+#[rstest]
+fn rejects_path_traversal_path_collision_and_missing_file() {
+    let suite = suite!();
+    let root = suite.scenario("invalid").seed(fixtures!("invalid"));
+
+    let escape_err =
+        load_catalog(&root.path().join("path_escape.yaml")).expect_err("path escape rejected");
+    assert_eq!(
+        escape_err.code(),
+        "soro.core.invalid_manifest",
+        "path escape error code"
+    );
+
+    let collision_err = load_catalog(&root.path().join("path_collision.yaml"))
+        .expect_err("path collision rejected");
+    assert_eq!(
+        collision_err.code(),
+        "soro.core.invalid_manifest",
+        "path collision error code"
+    );
+
+    let missing_err =
+        load_catalog(&root.path().join("does-not-exist.yaml")).expect_err("missing file fails");
+    assert_eq!(missing_err.code(), "soro.core.io", "missing file io code");
+}
+
+#[rstest]
+fn parses_task_command_as_shell_string_or_argv_list() {
+    let raw = fixture!("formats/argv_task.yaml").text();
+    let parsed =
+        parse_catalog_str("argv_task.yaml", &raw, &ctl_input::YAML).expect("argv task parses");
+    assert_eq!(
+        parsed.tasks["shell_task"].cmd,
+        TaskCommand::Shell("git status -sb".to_owned()),
+        "shell task parsed"
+    );
+    assert_eq!(
+        parsed.tasks["argv_task"].cmd,
+        TaskCommand::Argv(vec![
+            "git".to_owned(),
+            "status".to_owned(),
+            "-sb".to_owned()
+        ]),
+        "argv task parsed"
     );
 }

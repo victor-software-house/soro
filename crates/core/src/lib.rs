@@ -31,11 +31,12 @@ pub use crate::{
         ConcurrencyConfig, DaemonConfig, DeletedRefPolicy, DivergedBranchPolicy, ForkLink,
         HooksConfig, LockRefsMode, MirrorConfig, MirrorOverride, MirrorPolicy,
         MirrorPolicyOverride, MirrorVisibility, MovedTagPolicy, ReleaseMirrorConfig,
-        ReleaseMirrorOverride, RepoEntry, TaskDef, TimeoutConfig, UpstreamDeletedPolicy,
+        ReleaseMirrorOverride, RepoEntry, TaskCommand, TaskDef, TimeoutConfig,
+        UpstreamDeletedPolicy,
     },
     pattern::{GlobMatcher, MirrorNameContext, MirrorNameTemplate},
     plan::{
-        MirrorProbe, PlanInput, ReconcileMode, RepoSyncPlan, SyncAction, UpstreamProbe,
-        plan_repo_sync,
+        ActionsChange, MirrorProbe, PlanInput, ReconcileMode, RepoSyncPlan, SyncAction,
+        UpstreamProbe, plan_repo_sync,
     },
 };

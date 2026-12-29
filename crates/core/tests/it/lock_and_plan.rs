@@ -8,10 +8,10 @@ use std::{
 use insta::{assert_snapshot, assert_yaml_snapshot};
 use rstest::rstest;
 use soro_core::{
-    ActionsPolicy, CatalogLock, DeletedRefPolicy, DivergedBranchPolicy, LOCK_SCHEMA_VERSION,
-    LockedRelease, LockedReleases, LockedRepo, LockedTags, MirrorPolicy, MirrorProbe,
-    MovedTagPolicy, PlanInput, ProvisionedMirror, ReconcileMode, RepoLockStatus, SyncAction,
-    UpstreamDeletedPolicy, UpstreamProbe, hash_properties, plan_repo_sync,
+    ActionsChange, ActionsPolicy, CatalogLock, DeletedRefPolicy, DivergedBranchPolicy,
+    LOCK_SCHEMA_VERSION, LockedRelease, LockedReleases, LockedRepo, LockedTags, MirrorPolicy,
+    MirrorProbe, MovedTagPolicy, PlanInput, ProvisionedMirror, ReconcileMode, RepoLockStatus,
+    SyncAction, UpstreamDeletedPolicy, UpstreamProbe, hash_properties, plan_repo_sync,
 };
 
 fn sha(tag: char) -> String {
@@ -104,7 +104,9 @@ fn planner_emits_noop_when_mirror_and_provisioning_match() {
         canonical_url: "https://github.com/acme/demo.git".to_owned(),
         default_branch: Some("main".to_owned()),
         branches: branches.clone(),
+        all_branches: branches.keys().cloned().collect(),
         tags: BTreeMap::new(),
+        all_tags: BTreeSet::new(),
         releases: BTreeMap::new(),
     };
     let mirror = MirrorProbe::Present {
@@ -139,7 +141,9 @@ fn planner_archives_divergence_once_and_skips_already_archived() {
         canonical_url: "https://github.com/acme/demo.git".to_owned(),
         default_branch: Some("main".to_owned()),
         branches: BTreeMap::from([("main".to_owned(), sha('b'))]),
+        all_branches: BTreeSet::from(["main".to_owned()]),
         tags: BTreeMap::new(),
+        all_tags: BTreeSet::new(),
         releases: BTreeMap::new(),
     };
     let mirror_first = MirrorProbe::Present {
@@ -228,7 +232,9 @@ fn planner_blocks_repo_id_mismatch_and_follows_rename() {
         canonical_url: "https://github.com/acme/old-name.git".to_owned(),
         default_branch: Some("main".to_owned()),
         branches: BTreeMap::from([("main".to_owned(), sha('c'))]),
+        all_branches: BTreeSet::from(["main".to_owned()]),
         tags: BTreeMap::new(),
+        all_tags: BTreeSet::new(),
         releases: BTreeMap::new(),
     };
     let hijack_input = PlanInput::builder()
@@ -258,7 +264,9 @@ fn planner_blocks_repo_id_mismatch_and_follows_rename() {
         canonical_url: "https://github.com/acme/new-name.git".to_owned(),
         default_branch: Some("main".to_owned()),
         branches: BTreeMap::from([("main".to_owned(), sha('a'))]),
+        all_branches: BTreeSet::from(["main".to_owned()]),
         tags: BTreeMap::from([("v1.0.0".to_owned(), sha('a'))]),
+        all_tags: BTreeSet::from(["v1.0.0".to_owned()]),
         releases: BTreeMap::from([(
             "v1.0.0".to_owned(),
             BTreeSet::from(["demo.tar.gz".to_owned()]),
@@ -290,7 +298,7 @@ fn planner_blocks_repo_id_mismatch_and_follows_rename() {
             SyncAction::ProvisionMirror {
                 mirror_repo: "acme-mirrors/demo".to_owned(),
                 create_repo: true,
-                disable_actions: true,
+                actions_change: Some(ActionsChange::Disable),
                 patch_properties: true,
             },
             SyncAction::CreateRef {
@@ -325,7 +333,9 @@ fn planner_covers_policies_for_deleted_refs_moved_tags_and_gone_upstream() {
         canonical_url: "https://github.com/acme/demo.git".to_owned(),
         default_branch: Some("main".to_owned()),
         branches: BTreeMap::from([("main".to_owned(), sha('b'))]),
+        all_branches: BTreeSet::from(["main".to_owned()]),
         tags: BTreeMap::from([("v1".to_owned(), sha('d'))]),
+        all_tags: BTreeSet::from(["v1".to_owned()]),
         releases: BTreeMap::new(),
     };
     let mirror = MirrorProbe::Present {
@@ -398,5 +408,232 @@ fn planner_covers_policies_for_deleted_refs_moved_tags_and_gone_upstream() {
             url: "https://github.com/acme/demo.git".to_owned(),
         }],
         "pause policy preserves mirror"
+    );
+}
+
+#[rstest]
+fn planner_respects_unfiltered_upstream_refs_enabled_actions_and_preserve_noop() {
+    let hash = props_hash();
+    let upstream = UpstreamProbe::Found {
+        repo_id: Some(7),
+        canonical_url: "https://github.com/acme/demo.git".to_owned(),
+        default_branch: Some("main".to_owned()),
+        branches: BTreeMap::from([("main".to_owned(), sha('b'))]),
+        all_branches: BTreeSet::from(["main".to_owned(), "still-upstream".to_owned()]),
+        tags: BTreeMap::from([("v1".to_owned(), sha('d'))]),
+        all_tags: BTreeSet::from(["v1".to_owned(), "untracked-tag".to_owned()]),
+        releases: BTreeMap::from([(
+            "v1".to_owned(),
+            BTreeSet::from(["a.tar.gz".to_owned(), "b.tar.gz".to_owned()]),
+        )]),
+    };
+    let mirror = MirrorProbe::Present {
+        branches: BTreeMap::from([
+            ("main".to_owned(), sha('a')),
+            ("still-upstream".to_owned(), sha('e')),
+            ("gone-branch".to_owned(), sha('f')),
+        ]),
+        tags: BTreeMap::from([
+            ("v1".to_owned(), sha('c')),
+            ("untracked-tag".to_owned(), sha('e')),
+            ("gone-tag".to_owned(), sha('f')),
+        ]),
+        releases: BTreeMap::from([("v1".to_owned(), BTreeSet::from(["a.tar.gz".to_owned()]))]),
+        actions_disabled: true,
+        custom_properties_hash: hash.clone(),
+    };
+    let locked = LockedRepo {
+        repo_id: Some(7),
+        upstream: "https://github.com/acme/demo.git".to_owned(),
+        default_branch: Some("main".to_owned()),
+        checkout_rev: None,
+        branches: BTreeMap::new(),
+        tags: LockedTags::default(),
+        releases: LockedReleases::default(),
+        provisioned: Some(ProvisionedMirror {
+            mirror_repo: "acme-mirrors/demo".to_owned(),
+            custom_properties_hash: hash.clone(),
+            actions_disabled: true,
+        }),
+        status: RepoLockStatus::Active,
+    };
+
+    let prune_policy = MirrorPolicy::default().with_on_deleted_ref(DeletedRefPolicy::Prune);
+    let enable_input = PlanInput::builder()
+        .repo_key("demo")
+        .mirror_repo("acme-mirrors/demo")
+        .desired_actions(ActionsPolicy::Enabled)
+        .desired_properties_hash(&hash)
+        .policy(prune_policy)
+        .sync_releases()
+        .archive_stamp("20261229-050607")
+        .locked(&locked)
+        .upstream(&upstream)
+        .mirror(&mirror)
+        .build();
+    let plan = plan_repo_sync(&enable_input, |_, _| true);
+    assert_eq!(
+        plan.actions,
+        vec![
+            SyncAction::ProvisionMirror {
+                mirror_repo: "acme-mirrors/demo".to_owned(),
+                create_repo: false,
+                actions_change: Some(ActionsChange::Enable),
+                patch_properties: false,
+            },
+            SyncAction::FastForward {
+                ref_name: "refs/heads/main".to_owned(),
+                old_oid: sha('a'),
+                new_oid: sha('b'),
+            },
+            SyncAction::PruneRef {
+                ref_name: "refs/heads/gone-branch".to_owned(),
+                old_oid: sha('f'),
+            },
+            SyncAction::ArchiveDiverged {
+                ref_name: "refs/tags/v1".to_owned(),
+                archive_ref: "refs/tags/diverged/v1/20261229-050607".to_owned(),
+                upstream_oid: sha('d'),
+                mirror_oid: sha('c'),
+            },
+            SyncAction::PruneRef {
+                ref_name: "refs/tags/gone-tag".to_owned(),
+                old_oid: sha('f'),
+            },
+            SyncAction::SyncRelease {
+                tag: "v1".to_owned(),
+                create_release: false,
+                missing_assets: vec!["b.tar.gz".to_owned()],
+            },
+        ],
+        "filters never prune live upstream refs, enabled actions reconcile, and partial assets sync"
+    );
+
+    let keep_upstream = UpstreamProbe::Found {
+        repo_id: Some(7),
+        canonical_url: "https://github.com/acme/demo.git".to_owned(),
+        default_branch: Some("main".to_owned()),
+        branches: BTreeMap::from([("main".to_owned(), sha('a'))]),
+        all_branches: BTreeSet::from(["main".to_owned()]),
+        tags: BTreeMap::new(),
+        all_tags: BTreeSet::new(),
+        releases: BTreeMap::new(),
+    };
+    let keep_mirror = MirrorProbe::Present {
+        branches: BTreeMap::from([
+            ("main".to_owned(), sha('a')),
+            ("deleted-branch".to_owned(), sha('f')),
+        ]),
+        tags: BTreeMap::from([("deleted-tag".to_owned(), sha('f'))]),
+        releases: BTreeMap::new(),
+        actions_disabled: true,
+        custom_properties_hash: hash.clone(),
+    };
+    let keep_input = PlanInput::builder()
+        .repo_key("demo")
+        .mirror_repo("acme-mirrors/demo")
+        .desired_actions(ActionsPolicy::Disabled)
+        .desired_properties_hash(&hash)
+        .policy(MirrorPolicy::default())
+        .archive_stamp("20261229-050607")
+        .locked(&locked)
+        .upstream(&keep_upstream)
+        .mirror(&keep_mirror)
+        .build();
+    let keep_plan = plan_repo_sync(&keep_input, |_, _| true);
+    assert!(
+        keep_plan.is_noop(),
+        "PreserveDeleted notices do not mark plan as having pending writes"
+    );
+    assert_eq!(keep_plan.actions.len(), 2, "records two preserved refs");
+
+    let fail_policy = MirrorPolicy::default()
+        .with_on_diverged_branch(DivergedBranchPolicy::Fail)
+        .with_on_moved_tag(MovedTagPolicy::Keep)
+        .with_on_upstream_deleted(UpstreamDeletedPolicy::Archive);
+    let gone = UpstreamProbe::Deleted {
+        url: "https://github.com/acme/demo.git".to_owned(),
+    };
+    let archive_gone = plan_repo_sync(
+        &PlanInput::builder()
+            .repo_key("demo")
+            .mirror_repo("acme-mirrors/demo")
+            .desired_actions(ActionsPolicy::Inherit)
+            .desired_properties_hash(&hash)
+            .policy(fail_policy)
+            .archive_stamp("20261229-050607")
+            .upstream(&gone)
+            .mirror(&keep_mirror)
+            .build(),
+        |_, _| false,
+    );
+    assert_eq!(
+        archive_gone.actions,
+        vec![SyncAction::ArchiveDeletedUpstream {
+            repo_id: None,
+            url: "https://github.com/acme/demo.git".to_owned(),
+        }],
+        "archive deleted policy"
+    );
+
+    let fail_gone = plan_repo_sync(
+        &PlanInput::builder()
+            .repo_key("demo")
+            .mirror_repo("acme-mirrors/demo")
+            .desired_actions(ActionsPolicy::Inherit)
+            .desired_properties_hash(&hash)
+            .policy(fail_policy.with_on_upstream_deleted(UpstreamDeletedPolicy::Fail))
+            .archive_stamp("20261229-050607")
+            .upstream(&gone)
+            .mirror(&keep_mirror)
+            .build(),
+        |_, _| false,
+    );
+    assert_eq!(
+        fail_gone.actions,
+        vec![SyncAction::FailDeletedUpstream {
+            repo_id: None,
+            url: "https://github.com/acme/demo.git".to_owned(),
+        }],
+        "fail deleted policy"
+    );
+
+    let fail_div = plan_repo_sync(
+        &PlanInput::builder()
+            .repo_key("demo")
+            .mirror_repo("acme-mirrors/demo")
+            .desired_actions(ActionsPolicy::Inherit)
+            .desired_properties_hash(&hash)
+            .policy(fail_policy)
+            .archive_stamp("20261229-050607")
+            .upstream(&upstream)
+            .mirror(&mirror)
+            .build(),
+        |_, _| false,
+    );
+    assert!(
+        fail_div.actions.iter().any(|action| matches!(
+            action,
+            SyncAction::FailDiverged {
+                ref_name: _,
+                upstream_oid: _,
+                mirror_oid: _
+            }
+        )),
+        "fail diverged policy emits FailDiverged"
+    );
+
+    let bad_lock = CatalogLock::from_toml_str("schema = 99\n").expect_err("bad lock schema fails");
+    assert_eq!(
+        bad_lock.code(),
+        "soro.core.invalid_lockfile",
+        "bad lock schema error code"
+    );
+    let syntax_lock =
+        CatalogLock::from_toml_str("not = [valid toml").expect_err("malformed lock toml fails");
+    assert_eq!(
+        syntax_lock.code(),
+        "soro.core.invalid_lockfile",
+        "malformed lock error code"
     );
 }

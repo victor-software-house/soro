@@ -166,14 +166,8 @@ impl LoadState {
             if catalog_dir == "." { file_dir.clone() } else { file_dir.join(catalog_dir) };
 
         for (key, entry) in repos {
-            if let Some(existing) = self.out.repos.get(&key) {
-                return Err(CoreError::DuplicateRepo {
-                    key,
-                    first: existing.source_file.clone(),
-                    second: file_path.to_path_buf(),
-                });
-            }
             let resolved = self.resolve_repo(&key, entry, file_path, &base_dir)?;
+            self.check_unique_repo(&resolved, file_path)?;
             self.out.repos.insert(key, resolved);
         }
 
@@ -205,6 +199,38 @@ impl LoadState {
         Ok(())
     }
 
+    fn check_unique_repo(
+        &self,
+        resolved: &ResolvedRepo,
+        file_path: &Path,
+    ) -> Result<(), CoreError> {
+        if let Some(existing) = self.out.repos.get(&resolved.key) {
+            return Err(CoreError::DuplicateRepo {
+                key: resolved.key.clone(),
+                first: existing.source_file.clone(),
+                second: file_path.to_path_buf(),
+            });
+        }
+        let collision = (resolved.checkout != CheckoutMode::Remote)
+            .then(|| {
+                self.out.repos.values().find(|repo| {
+                    repo.checkout != CheckoutMode::Remote && repo.rel_path == resolved.rel_path
+                })
+            })
+            .flatten();
+        collision.map_or(Ok(()), |other| {
+            Err(CoreError::InvalidManifest {
+                path: file_path.display().to_string(),
+                reason: format!(
+                    "repos `{}` and `{}` share checkout path `{}`",
+                    other.key,
+                    resolved.key,
+                    resolved.rel_path.display()
+                ),
+            })
+        })
+    }
+
     fn resolve_repo(
         &self,
         key: &str,
@@ -228,8 +254,12 @@ impl LoadState {
         let abs_checkout = normalize_path(&file_base_dir.join(raw_rel));
         let rel_path = abs_checkout
             .strip_prefix(&self.out.root_dir)
+            .ok()
             .map(Path::to_path_buf)
-            .unwrap_or(abs_checkout);
+            .ok_or_else(|| CoreError::InvalidManifest {
+                path: source_file.display().to_string(),
+                reason: format!("repo `{key}` checkout path `{raw_rel}` escapes the catalog root"),
+            })?;
         let checkout = entry.checkout.unwrap_or(self.out.manifest.catalog.checkout);
 
         Ok(ResolvedRepo {

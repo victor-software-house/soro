@@ -15,7 +15,7 @@ task = 300
 [mirror]
 name_pattern = "{name}"
 branches = ["$default"]
-tags = ["*"]
+tags = ["**"]
 
 [releases]
 enabled = false

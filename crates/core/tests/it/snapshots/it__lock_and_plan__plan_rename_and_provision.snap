@@ -12,7 +12,7 @@ actions:
   - action: provision-mirror
     mirror_repo: acme-mirrors/demo
     create_repo: true
-    disable_actions: true
+    actions_change: disable
     patch_properties: true
   - action: create-ref
     ref_name: refs/heads/main

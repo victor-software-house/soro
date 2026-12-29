@@ -4,6 +4,9 @@ use globset::{GlobBuilder, GlobMatcher};
 
 use crate::error::CoreError;
 
+/// Maximum nesting depth allowed for `!` and `(...)` in [`TargetExpr`].
+const MAX_EXPR_DEPTH: usize = 64;
+
 /// Repo data tested against a [`TargetExpr`].
 #[derive(Debug, Clone, Copy)]
 pub struct TargetSubject<'a> {
@@ -78,7 +81,7 @@ impl TargetExpr {
             tokens,
             pos: 0,
         };
-        let expr = parser.parse_or()?;
+        let expr = parser.parse_or(0)?;
         parser.peek().map_or_else(
             || Ok(expr),
             |extra| {
@@ -187,7 +190,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, CoreError> {
             _ => {
                 let start = index;
                 while let Some(&ch) = bytes.get(index) {
-                    if ch.is_ascii_whitespace() || matches!(ch, b'(' | b')' | b'!' | b'&' | b'|') {
+                    if ch.is_ascii_whitespace() || matches!(ch, b'(' | b')' | b'&' | b'|') {
                         break;
                     }
                     index += 1;
@@ -226,36 +229,52 @@ impl Parser<'_> {
         Some(token)
     }
 
-    fn parse_or(&mut self) -> Result<TargetExpr, CoreError> {
-        let mut left = self.parse_and()?;
+    fn check_depth(&self, depth: usize, offset: usize) -> Result<usize, CoreError> {
+        let next = depth + 1;
+        if next > MAX_EXPR_DEPTH {
+            return Err(CoreError::InvalidExpression {
+                expr: self.raw.to_owned(),
+                offset,
+                reason: format!("expression nesting exceeds maximum depth of {MAX_EXPR_DEPTH}"),
+            });
+        }
+        Ok(next)
+    }
+
+    fn parse_or(&mut self, depth: usize) -> Result<TargetExpr, CoreError> {
+        let mut left = self.parse_and(depth)?;
         while matches!(self.peek().map(|tok| &tok.lexeme), Some(Lexeme::Or)) {
             let _ = self.next();
-            let right = self.parse_and()?;
+            let right = self.parse_and(depth)?;
             left = TargetExpr::Or(Box::new(left), Box::new(right));
         }
         Ok(left)
     }
 
-    fn parse_and(&mut self) -> Result<TargetExpr, CoreError> {
-        let mut left = self.parse_unary()?;
+    fn parse_and(&mut self, depth: usize) -> Result<TargetExpr, CoreError> {
+        let mut left = self.parse_unary(depth)?;
         while matches!(self.peek().map(|tok| &tok.lexeme), Some(Lexeme::And)) {
             let _ = self.next();
-            let right = self.parse_unary()?;
+            let right = self.parse_unary(depth)?;
             left = TargetExpr::And(Box::new(left), Box::new(right));
         }
         Ok(left)
     }
 
-    fn parse_unary(&mut self) -> Result<TargetExpr, CoreError> {
-        if matches!(self.peek().map(|tok| &tok.lexeme), Some(Lexeme::Not)) {
+    fn parse_unary(&mut self, depth: usize) -> Result<TargetExpr, CoreError> {
+        if let Some(tok) = self.peek()
+            && matches!(tok.lexeme, Lexeme::Not)
+        {
+            let offset = tok.offset;
+            let next_depth = self.check_depth(depth, offset)?;
             let _ = self.next();
-            let inner = self.parse_unary()?;
+            let inner = self.parse_unary(next_depth)?;
             return Ok(TargetExpr::Not(Box::new(inner)));
         }
-        self.parse_primary()
+        self.parse_primary(depth)
     }
 
-    fn parse_primary(&mut self) -> Result<TargetExpr, CoreError> {
+    fn parse_primary(&mut self, depth: usize) -> Result<TargetExpr, CoreError> {
         let Some(token) = self.next() else {
             return Err(CoreError::InvalidExpression {
                 expr: self.raw.to_owned(),
@@ -265,7 +284,8 @@ impl Parser<'_> {
         };
         match token.lexeme {
             Lexeme::LParen => {
-                let inner = self.parse_or()?;
+                let next_depth = self.check_depth(depth, token.offset)?;
+                let inner = self.parse_or(next_depth)?;
                 match self.next() {
                     Some(Token {
                         offset: _,
