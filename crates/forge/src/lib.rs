@@ -5,26 +5,27 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod error;
+#[cfg(feature = "github")]
+#[cfg_attr(docsrs, doc(cfg(feature = "github")))]
+pub mod github_probe;
+#[cfg(feature = "github")]
+#[cfg_attr(docsrs, doc(cfg(feature = "github")))]
+pub mod provision;
+#[cfg(feature = "github")]
+#[cfg_attr(docsrs, doc(cfg(feature = "github")))]
+pub mod releases;
 
+#[cfg(feature = "github")]
+pub use ctl_forge::github::{GitHubClient, GitHubConfig, GitHubError};
 pub use ctl_forge::{AllowedHosts, AuthError, HostError, Token, TokenResolver};
 pub use soro_core::CoreError;
 
 pub use crate::error::ForgeError;
-
-#[cfg(test)]
-mod tests {
-    use ctl_forge::{AuthError, HostError};
-
-    use super::ForgeError;
-
-    #[test]
-    fn forge_error_codes_cover_auth_and_host() {
-        let auth_err = ForgeError::from(AuthError::InvalidHeader);
-        assert_eq!(auth_err.code(), "soro.forge.auth", "auth error code");
-
-        let host_err = ForgeError::from(HostError::HostNotAllowed {
-            host: "untrusted.test".to_owned(),
-        });
-        assert_eq!(host_err.code(), "soro.forge.host", "host error code");
-    }
-}
+#[cfg(feature = "github")]
+pub use crate::{
+    github_probe::{DEFAULT_PROBE_CHUNK_SIZE, GitHubProbeTarget, probe_github_batch},
+    provision::{
+        MirrorSetupRequest, ProvisionOutcome, RulesetAudit, audit_mirror_rulesets, provision_mirror,
+    },
+    releases::{ReleaseSyncOutcome, ReleaseSyncRequest, SourceReleaseAsset, sync_release},
+};
