@@ -2,14 +2,16 @@
 //! hook helpers for [`super::sync_catalog`].
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Error as IoError,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
-use soro_core::{CheckoutMode, ResolvedCatalog, ResolvedRepo};
-use soro_git::{CheckoutOutcome, CheckoutSpec, prepare_checkout};
+use soro_core::{CatalogLock, CheckoutMode, ResolvedCatalog, ResolvedRepo};
+use soro_git::{CheckoutOutcome, CheckoutSpec, gix, prepare_checkout};
+use tokio::task::JoinSet;
 
 use crate::{
     error::SdkError,
@@ -53,7 +55,10 @@ pub(super) async fn sync_single_repo(
         CheckoutOutcome::RemoteOnly => ("remote", None),
     };
     let hooks_run = if let (true, Some(hook_phase)) = (request.run_hooks, phase) {
-        let count = run_hooks(catalog, hook_phase, repo).await?.len();
+        let count = scheduler
+            .run_local(run_hooks(catalog, hook_phase, repo))
+            .await?
+            .len();
         if hook_phase == HookPhase::PostClone {
             let _ = fs::remove_file(&marker);
         }
@@ -360,4 +365,117 @@ fn upstream_host(upstream: &str) -> &str {
             .filter(|host| !host.is_empty())
             .unwrap_or("local")
     })
+}
+
+/// Fetches live branch tips in parallel for each locked repo.
+///
+/// Falls back to local `refs/remotes/origin/*` tips if a remote call fails.
+pub async fn probe_live_branch_tips(
+    catalog: &ResolvedCatalog,
+    locked: &CatalogLock,
+    selected_keys: &BTreeSet<String>,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let scheduler = Arc::new(WorkScheduler::from_config(
+        catalog.manifest.catalog.concurrency,
+    ));
+    let mut join_set = JoinSet::new();
+    let http_timeout = catalog.manifest.catalog.timeouts.http;
+
+    for key in selected_keys {
+        let Some(repo_entry) = catalog.repos.get(key) else {
+            continue;
+        };
+        let has_locked_branches = locked
+            .repos
+            .get(key)
+            .is_some_and(|entry| !entry.branches.is_empty());
+        if !has_locked_branches {
+            continue;
+        }
+        let key_owned = key.clone();
+        let upstream = canonical_upstream(&repo_entry.entry.upstream);
+        let root_dir = catalog.root_dir.clone();
+        let checkout_dir = catalog.root_dir.join(&repo_entry.rel_path);
+        let sched = Arc::clone(&scheduler);
+        join_set.spawn(async move {
+            let tips =
+                probe_single_repo_tips(&upstream, &root_dir, &checkout_dir, http_timeout, &sched)
+                    .await;
+            (key_owned, tips)
+        });
+    }
+
+    let mut live = BTreeMap::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((key, Some(branches))) = joined {
+            live.insert(key, branches);
+        }
+    }
+    live
+}
+
+async fn probe_single_repo_tips(
+    upstream: &str,
+    root_dir: &Path,
+    checkout_dir: &Path,
+    timeout: u64,
+    scheduler: &WorkScheduler,
+) -> Option<BTreeMap<String, String>> {
+    let host = upstream_host(upstream);
+    let empty_env = BTreeMap::new();
+    let args = vec![
+        "ls-remote".to_owned(),
+        "--heads".to_owned(),
+        "--".to_owned(),
+        upstream.to_owned(),
+    ];
+    if let Ok(out) = scheduler
+        .run_network(
+            host,
+            run_child(
+                &ChildSpec::builder()
+                    .program("git")
+                    .args(&args)
+                    .cwd(root_dir)
+                    .env(&empty_env)
+                    .env_policy(EnvPolicy::InheritOverlay)
+                    .timeout_secs(timeout)
+                    .build(),
+            ),
+        )
+        .await
+    {
+        let mut branches = BTreeMap::new();
+        for line in out.stdout.lines() {
+            if let Some((oid, ref_name)) = line.split_once('\t')
+                && let Some(branch) = ref_name.strip_prefix("refs/heads/")
+            {
+                branches.insert(branch.to_owned(), oid.trim().to_owned());
+            }
+        }
+        if !branches.is_empty() {
+            return Some(branches);
+        }
+    }
+    read_local_remote_branch_tips(checkout_dir)
+}
+
+fn read_local_remote_branch_tips(checkout_dir: &Path) -> Option<BTreeMap<String, String>> {
+    let repo = gix::open(checkout_dir).ok()?;
+    let platform = repo.references().ok()?;
+    let iter = platform.prefixed("refs/remotes/origin/").ok()?;
+    let mut branches = BTreeMap::new();
+    for mut reference in iter.flatten() {
+        let full = reference.name().as_bstr().to_string();
+        let Some(branch) = full.strip_prefix("refs/remotes/origin/") else {
+            continue;
+        };
+        if branch == "HEAD" {
+            continue;
+        }
+        if let Ok(oid) = reference.peel_to_id() {
+            branches.insert(branch.to_owned(), oid.to_string());
+        }
+    }
+    (!branches.is_empty()).then_some(branches)
 }

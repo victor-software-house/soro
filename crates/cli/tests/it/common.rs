@@ -215,6 +215,58 @@ pub(crate) fn make_dirty_and_drift_lockfile(root: &Path) {
     fs::write(&lock_path, rendered).expect("writes mutated lock");
 }
 
+#[cfg(unix)]
+#[expect(clippy::expect_used, reason = "integration test helper")]
+pub(crate) fn stage_pin_variants_workspace() -> TempDir {
+    let suite = stage_sync_workspace_fixture();
+    let origin = suite.path().join("origin/alpha.git");
+    let origin_str = origin.to_str().expect("utf8 origin");
+    let out = Command::new("git")
+        .current_dir(suite.path().join("seed-alpha"))
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("reads seed HEAD");
+    let head_sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let catalog = [
+        "schema: 1",
+        "catalog:",
+        "  dir: repos",
+        "  checkout: clone",
+        "  lock_refs: summary",
+        "repos:",
+        "  alpha:",
+        &format!("    upstream: {origin_str}"),
+        "    pin: latest",
+        "  head_ref:",
+        &format!("    upstream: {origin_str}"),
+        "    pin: refs/heads/main",
+        "  detached:",
+        &format!("    upstream: {origin_str}"),
+        &format!("    pin: {head_sha}"),
+        "  remote_only:",
+        &format!("    upstream: {origin_str}"),
+        "    checkout: remote",
+        "  submod:",
+        &format!("    upstream: {origin_str}"),
+        "    checkout: submodule",
+        "    pin: main",
+        "",
+    ]
+    .join("\n");
+    fs::write(suite.path().join("catalog.yaml"), catalog).expect("writes pin-variants catalog");
+    suite
+}
+
+#[cfg(unix)]
+#[expect(clippy::expect_used, reason = "integration test helper")]
+pub(crate) fn mutate_gitmodules_for_drift(root: &Path) {
+    fs::write(
+        root.join(".gitmodules"),
+        fixture!("workspace/drifted.gitmodules").text(),
+    )
+    .expect("writes drifted gitmodules");
+}
+
 #[rstest_fixture]
 pub(crate) fn snap_settings() -> SettingsBindDropGuard {
     let mut settings = Settings::clone_current();

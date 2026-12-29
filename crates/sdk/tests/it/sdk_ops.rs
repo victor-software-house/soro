@@ -381,3 +381,80 @@ mod forkctl_tests {
         assert_eq!(wrapped.ahead_commits, 1, "wrapped ahead count");
     }
 }
+
+#[rstest]
+fn canonical_upstream_and_lock_coercion_reject_summary_expansion() {
+    use std::collections::BTreeMap;
+
+    use ctl_fixture::{fixtures, suite};
+    use soro_core::{
+        CatalogLock, LockRefsMode, LockedRelease, LockedReleases, LockedRepo, LockedTags,
+        RepoLockStatus, load_catalog,
+    };
+    use soro_sdk::{
+        LockWriteMode, canonical_upstream, lock_catalog, lockfile_path, write_lockfile_atomic,
+    };
+
+    assert_eq!(
+        canonical_upstream("acme/demo"),
+        "https://github.com/acme/demo.git",
+        "owner/repo expands to canonical github https url"
+    );
+    assert_eq!(
+        canonical_upstream("acme/demo.git"),
+        "https://github.com/acme/demo.git",
+        "owner/repo.git does not double suffix"
+    );
+    assert_eq!(
+        canonical_upstream("https://example.com/a/b.git/"),
+        "https://example.com/a/b.git",
+        "trailing slash trimmed"
+    );
+
+    let suite = suite!();
+    let root = suite.scenario("coerce").seed(fixtures!("workspace"));
+    let catalog = load_catalog(&root.path().join("catalog.yaml")).expect("catalog loads");
+    let mut lock = CatalogLock::default();
+    let mut tags = BTreeMap::new();
+    tags.insert(
+        "v1.0.0".to_owned(),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+    );
+    let mut releases = BTreeMap::new();
+    releases.insert(
+        "v1.0.0".to_owned(),
+        LockedRelease {
+            name: None,
+            assets: BTreeMap::new(),
+        },
+    );
+    let mut entry = LockedRepo {
+        repo_id: None,
+        upstream: catalog.repos["alpha"].entry.upstream.clone(),
+        default_branch: None,
+        checkout_rev: None,
+        branches: BTreeMap::new(),
+        tags: LockedTags::summary_from(&tags),
+        releases: LockedReleases::summary_from(&releases, Some("v1.0.0".to_owned())),
+        provisioned: None,
+        status: RepoLockStatus::Active,
+    };
+    lock.repos.insert("alpha".to_owned(), entry.clone());
+    write_lockfile_atomic(&lockfile_path(&catalog.root_dir), &lock).expect("writes summary lock");
+
+    let tag_err = lock_catalog(&catalog, Some(LockRefsMode::Full), LockWriteMode::CheckOnly)
+        .expect_err("non-empty tag summary rejects expansion to full");
+    assert_eq!(tag_err.code(), "soro.sdk.io", "tag expansion error code");
+
+    entry.tags = LockedTags::default();
+    lock.repos.insert("alpha".to_owned(), entry);
+    write_lockfile_atomic(&lockfile_path(&catalog.root_dir), &lock)
+        .expect("writes release summary lock");
+    let rel_err = lock_catalog(&catalog, Some(LockRefsMode::Full), LockWriteMode::CheckOnly)
+        .expect_err("non-empty release summary rejects expansion to full");
+    assert_eq!(
+        rel_err.code(),
+        "soro.sdk.io",
+        "release expansion error code"
+    );
+}

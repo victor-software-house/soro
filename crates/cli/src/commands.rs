@@ -11,19 +11,14 @@ use soro_sdk::{
     CatalogFinding, EnvPolicy, FindingSeverity, InitMode, InitRequest, InitSummary, LockWriteMode,
     RunOptions, SdkError, SyncRequest, SyncSummary, block_on, check_fork_lag,
     check_pre_push_freshness, check_workspace_integrity,
-    core::{
-        CatalogLock, DaemonConfig, LockRefsMode, ResolvedCatalog, ResolvedRepo, discover_catalog,
-        load_catalog,
-    },
+    core::{DaemonConfig, LockRefsMode, ResolvedCatalog, discover_catalog, load_catalog},
     daemon::{
         DaemonClient, DaemonServerConfig, ServiceSpec, install_service,
         protocol as daemon_protocol, render_launchd_plist, render_systemd_units, soro_service,
         uninstall_service,
     },
-    exec_command,
-    git::gix,
-    init_catalog, inspect_status, lock_catalog, lockfile_path, read_lockfile, run_task,
-    select_repos, serve_daemon, sync_catalog,
+    exec_command, init_catalog, inspect_status, lock_catalog, lockfile_path,
+    probe_live_branch_tips, read_lockfile, run_task, select_repos, serve_daemon, sync_catalog,
 };
 
 use crate::{
@@ -218,7 +213,7 @@ fn run_check(catalog: &ResolvedCatalog, args: &CheckArgs) -> Result<CheckReport>
     let mut findings = check_workspace_integrity(catalog, lock.as_ref())
         .map_err(|err| CliDiagnostic::from(err).into_anyhow())?;
     if let Some(locked) = lock.as_ref() {
-        let live_branches = block_on(collect_live_branch_tips(catalog, locked, &selected_keys))
+        let live_branches = block_on(probe_live_branch_tips(catalog, locked, &selected_keys))
             .map_err(|err| CliDiagnostic::from(err).into_anyhow())?;
         findings.extend(check_pre_push_freshness(catalog, locked, &live_branches));
     }
@@ -343,99 +338,6 @@ fn run_exec(catalog: &ResolvedCatalog, args: &ExecArgs) -> Result<TaskReport> {
         label: args.argv.join(" "),
         results,
     })
-}
-
-async fn collect_live_branch_tips(
-    catalog: &ResolvedCatalog,
-    locked: &CatalogLock,
-    selected_keys: &BTreeSet<String>,
-) -> BTreeMap<String, BTreeMap<String, String>> {
-    use soro_sdk::{ChildSpec, WorkScheduler, run_child};
-
-    let scheduler = WorkScheduler::from_config(catalog.manifest.catalog.concurrency);
-    let mut live = BTreeMap::new();
-    let empty_env = BTreeMap::new();
-    for key in selected_keys {
-        let Some(repo_entry) = catalog.repos.get(key) else {
-            continue;
-        };
-        let has_locked_branches = locked
-            .repos
-            .get(key)
-            .is_some_and(|entry| !entry.branches.is_empty());
-        if !has_locked_branches {
-            continue;
-        }
-        let upstream = repo_entry.entry.upstream.as_str();
-        let host = upstream.split_once("://").map_or("local", |(_, rest)| {
-            rest.split('/')
-                .next()
-                .filter(|h| !h.is_empty())
-                .unwrap_or("local")
-        });
-        let args = vec![
-            "ls-remote".to_owned(),
-            "--heads".to_owned(),
-            upstream.to_owned(),
-        ];
-        if let Ok(out) = scheduler
-            .run_network(
-                host,
-                run_child(
-                    &ChildSpec::builder()
-                        .program("git")
-                        .args(&args)
-                        .cwd(&catalog.root_dir)
-                        .env(&empty_env)
-                        .env_policy(EnvPolicy::InheritOverlay)
-                        .timeout_secs(catalog.manifest.catalog.timeouts.http)
-                        .build(),
-                ),
-            )
-            .await
-        {
-            let mut branches = BTreeMap::new();
-            for line in out.stdout.lines() {
-                if let Some((oid, ref_name)) = line.split_once('\t')
-                    && let Some(branch) = ref_name.strip_prefix("refs/heads/")
-                {
-                    branches.insert(branch.to_owned(), oid.trim().to_owned());
-                }
-            }
-            if !branches.is_empty() {
-                live.insert(key.clone(), branches);
-                continue;
-            }
-        }
-        if let Some(fallback) = read_local_remote_branch_tips(catalog, repo_entry) {
-            live.insert(key.clone(), fallback);
-        }
-    }
-    live
-}
-
-fn read_local_remote_branch_tips(
-    catalog: &ResolvedCatalog,
-    repo_entry: &ResolvedRepo,
-) -> Option<BTreeMap<String, String>> {
-    let abs = catalog.root_dir.join(&repo_entry.rel_path);
-    let repo = gix::open(&abs).ok()?;
-    let platform = repo.references().ok()?;
-    let iter = platform.prefixed("refs/remotes/origin/").ok()?;
-    let mut branches = BTreeMap::new();
-    for mut reference in iter.flatten() {
-        let full = reference.name().as_bstr().to_string();
-        let Some(branch) = full.strip_prefix("refs/remotes/origin/") else {
-            continue;
-        };
-        if branch == "HEAD" {
-            continue;
-        }
-        if let Ok(oid) = reference.peel_to_id() {
-            branches.insert(branch.to_owned(), oid.to_string());
-        }
-    }
-    (!branches.is_empty()).then_some(branches)
 }
 
 fn default_runtime_dir() -> PathBuf {

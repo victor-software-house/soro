@@ -26,7 +26,7 @@ use soro_core::{
 #[cfg(all(feature = "daemon", feature = "tasks"))]
 use soro_daemon::BoundDaemon;
 #[cfg(all(feature = "git", feature = "tasks"))]
-use soro_git::{GitmodulesEntry, sync_gitmodules_file};
+use soro_git::sync_gitmodules_file;
 #[cfg(feature = "tasks")]
 use tokio::runtime::Builder as RuntimeBuilder;
 #[cfg(all(feature = "daemon", feature = "tasks"))]
@@ -35,6 +35,8 @@ use tokio::signal;
 use tokio::task::JoinSet;
 
 #[cfg(all(feature = "git", feature = "tasks"))]
+pub use self::sync::probe_live_branch_tips;
+#[cfg(all(feature = "git", feature = "tasks"))]
 use self::sync::sync_single_repo;
 use crate::{
     error::SdkError,
@@ -42,7 +44,7 @@ use crate::{
     lock_io::{lockfile_path, read_lockfile, write_lockfile_atomic},
 };
 #[cfg(all(feature = "git", feature = "tasks"))]
-use crate::{findings::pin_as_branch, scheduler::WorkScheduler};
+use crate::{findings::expected_submodule_entries, scheduler::WorkScheduler};
 #[cfg(feature = "tasks")]
 use crate::{
     findings::resolve_mirror_slug,
@@ -534,29 +536,6 @@ fn static_sync_row(repo: &ResolvedRepo, action: &str) -> RepoSyncRow {
     }
 }
 
-#[cfg(all(feature = "git", feature = "tasks"))]
-fn build_submodule_entries(catalog: &ResolvedCatalog) -> BTreeMap<String, GitmodulesEntry> {
-    let mut entries = BTreeMap::new();
-    for repo in catalog
-        .repos
-        .values()
-        .filter(|repo| repo.checkout == CheckoutMode::Submodule)
-    {
-        let path = repo.rel_path.display().to_string();
-        entries.insert(
-            path.clone(),
-            GitmodulesEntry {
-                name: repo.key.clone(),
-                path,
-                url: canonical_upstream(&repo.entry.upstream),
-                branch: pin_as_branch(&repo.entry.pin).map(str::to_owned),
-                extra: BTreeMap::new(),
-            },
-        );
-    }
-    entries
-}
-
 /// Syncs workspace checkouts, `.gitmodules`, `catalog.lock`, and lifecycle
 /// hooks for matching repos.
 ///
@@ -618,16 +597,31 @@ pub async fn sync_catalog(
         });
     }
 
+    let mut first_error: Option<SdkError> = None;
     while let Some(joined) = join_set.join_next().await {
-        let (idx, row) = joined.map_err(|err| SdkError::ChildFailed {
-            argv: vec!["sync".to_owned()],
-            status: "sync task join error".to_owned(),
-            stderr: err.to_string(),
-        })??;
-        ordered_rows.insert(idx, row);
+        let task_result = joined
+            .map_err(|err| SdkError::ChildFailed {
+                argv: vec!["sync".to_owned()],
+                status: "sync task join error".to_owned(),
+                stderr: err.to_string(),
+            })
+            .and_then(|res| res);
+        match task_result {
+            Ok((idx, row)) => {
+                ordered_rows.insert(idx, row);
+            }
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_error {
+        return Err(err);
     }
 
-    let submodule_entries = build_submodule_entries(catalog);
+    let submodule_entries = expected_submodule_entries(catalog);
     let gitmodules_updated = !request.dry_run
         && has_selected_submodules
         && !submodule_entries.is_empty()

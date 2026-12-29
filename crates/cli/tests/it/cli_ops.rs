@@ -6,7 +6,8 @@ use serde_json::Value;
 
 #[cfg(unix)]
 use crate::common::{
-    make_dirty_and_drift_lockfile, spawn_soro_daemon, stage_extended_sync_workspace,
+    make_dirty_and_drift_lockfile, mutate_gitmodules_for_drift, spawn_soro_daemon,
+    stage_extended_sync_workspace, stage_pin_variants_workspace,
 };
 use crate::common::{
     run_soro, snap_settings, stage_broken_fixture, stage_sync_workspace_fixture,
@@ -364,5 +365,105 @@ fn sync_submodules_bare_hooks_locked_and_check_findings_cover_paths() {
     assert_ne!(
         locked_sync.code, 0,
         "sync --locked rejects drifted lockfile"
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+fn cli_completions_daemon_errors_and_flag_validation_work() {
+    let suite = stage_workspace_fixture();
+    let catalog_path = suite.path().join("catalog.yaml");
+    let catalog_arg = catalog_path.to_str().expect("utf8 catalog path");
+
+    let comp = run_soro(suite.path(), &["completion", "bash"]);
+    assert_eq!(comp.code, 0, "completion bash exits 0: {}", comp.stderr);
+    assert!(comp.stdout.contains("soro"), "bash completion names soro");
+
+    let list_explicit = run_soro(
+        suite.path(),
+        &["--catalog", catalog_arg, "--jobs", "2", "list"],
+    );
+    assert_eq!(list_explicit.code, 0, "explicit --catalog and --jobs work");
+
+    let bad_jobs = run_soro(suite.path(), &["--jobs", "0", "list"]);
+    assert_ne!(bad_jobs.code, 0, "--jobs 0 fails");
+
+    let init_exists = run_soro(suite.path(), &["init"]);
+    assert_ne!(
+        init_exists.code, 0,
+        "init without --force fails on existing"
+    );
+
+    let init_force = run_soro(
+        suite.path(),
+        &["init", "--force", "--manifest-format", "toml"],
+    );
+    assert_eq!(init_force.code, 0, "init --force toml succeeds");
+
+    let bad_env_empty = run_soro(suite.path(), &["run", "-e", "=bad", "greet"]);
+    assert_ne!(bad_env_empty.code, 0, "empty env key rejected");
+
+    let bad_env_no_eq = run_soro(suite.path(), &["run", "-e", "NOEQUALS", "greet"]);
+    assert_ne!(bad_env_no_eq.code, 0, "env without = rejected");
+
+    let no_sock = "/tmp/soro-missing-test-daemon.sock";
+    let status_err = run_soro(suite.path(), &["daemon", "status", "--socket", no_sock]);
+    assert_ne!(status_err.code, 0, "daemon status on missing socket fails");
+
+    let stop_err = run_soro(suite.path(), &["daemon", "stop", "--socket", no_sock]);
+    assert_ne!(stop_err.code, 0, "daemon stop on missing socket fails");
+
+    let systemd = run_soro(suite.path(), &["daemon", "unit", "--target", "systemd"]);
+    assert_eq!(systemd.code, 0, "default systemd unit renders");
+
+    let launchd = run_soro(suite.path(), &["daemon", "unit", "--target", "launchd"]);
+    assert_eq!(launchd.code, 0, "default launchd unit renders");
+}
+
+#[cfg(unix)]
+#[rstest]
+fn sync_pin_variants_lock_modes_and_submodule_drift_cover_paths() {
+    let suite = stage_pin_variants_workspace();
+
+    let synced = run_soro(suite.path(), &["sync", "--no-hooks", "--format", "json"]);
+    assert_eq!(
+        synced.code, 0,
+        "pin-variants sync exits 0: {}",
+        synced.stderr
+    );
+
+    let lock_full = run_soro(
+        suite.path(),
+        &["lock", "--refs", "full", "--format", "pretty"],
+    );
+    assert_eq!(
+        lock_full.code, 0,
+        "lock --refs full succeeds: {}",
+        lock_full.stderr
+    );
+
+    let lock_summary = run_soro(
+        suite.path(),
+        &["lock", "--refs", "summary", "--format", "pretty"],
+    );
+    assert_eq!(
+        lock_summary.code, 0,
+        "lock --refs summary coerces full lock: {}",
+        lock_summary.stderr
+    );
+
+    mutate_gitmodules_for_drift(suite.path());
+    let check_json = run_soro(suite.path(), &["check", "--strict", "--format", "json"]);
+    assert_ne!(check_json.code, 0, "check detects submodule drift");
+    let raw = if check_json.stdout.trim().is_empty() {
+        &check_json.stderr
+    } else {
+        &check_json.stdout
+    };
+    let parsed: Value = serde_json::from_str(raw).expect("valid check json");
+    let findings = parsed["findings"].as_array().expect("findings array");
+    assert!(
+        findings.iter().any(|f| f["finding"] == "submodule-drift"),
+        "json check reports submodule-drift"
     );
 }

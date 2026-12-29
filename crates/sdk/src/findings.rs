@@ -13,7 +13,7 @@ use crate::{error::SdkError, lock_io::lockfile_path};
 
 /// Normalizes an `owner/repo` slug or Git URL to a canonical HTTPS clone URL.
 #[must_use]
-pub(crate) fn canonical_upstream(raw: &str) -> String {
+pub fn canonical_upstream(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if !trimmed.contains("://") && !trimmed.contains(':') {
         let mut parts = trimmed.split('/');
@@ -362,16 +362,14 @@ pub fn check_workspace_integrity(
     Ok(findings)
 }
 
+/// Builds the canonical `.gitmodules` map expected for every `submodule`
+/// repository declared in `catalog`.
 #[cfg(feature = "git")]
-fn check_submodules_on_disk(
+#[must_use]
+pub(crate) fn expected_submodule_entries(
     catalog: &ResolvedCatalog,
-    findings: &mut Vec<CatalogFinding>,
-) -> Result<(), SdkError> {
-    use std::{fs, io::ErrorKind};
-
-    use soro_git::{GitmodulesEntry, SubmoduleDrift, check_gitmodules_parity, parse_gitmodules};
-
-    let expected: BTreeMap<String, GitmodulesEntry> = catalog
+) -> BTreeMap<String, soro_git::GitmodulesEntry> {
+    catalog
         .repos
         .values()
         .filter(|repo| repo.checkout == CheckoutMode::Submodule)
@@ -379,16 +377,28 @@ fn check_submodules_on_disk(
             let path = repo.rel_path.display().to_string();
             (
                 path.clone(),
-                GitmodulesEntry {
+                soro_git::GitmodulesEntry {
                     name: repo.key.clone(),
                     path,
-                    url: repo.entry.upstream.clone(),
+                    url: canonical_upstream(&repo.entry.upstream),
                     branch: pin_as_branch(&repo.entry.pin).map(str::to_owned),
                     extra: BTreeMap::new(),
                 },
             )
         })
-        .collect();
+        .collect()
+}
+
+#[cfg(feature = "git")]
+fn check_submodules_on_disk(
+    catalog: &ResolvedCatalog,
+    findings: &mut Vec<CatalogFinding>,
+) -> Result<(), SdkError> {
+    use std::{fs, io::ErrorKind};
+
+    use soro_git::{SubmoduleDrift, check_gitmodules_parity, parse_gitmodules};
+
+    let expected = expected_submodule_entries(catalog);
     if expected.is_empty() {
         return Ok(());
     }
