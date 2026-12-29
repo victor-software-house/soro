@@ -1,0 +1,27 @@
+[package]
+name = "soro-git"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust Git probing, pack fetch, Smart HTTP ref-lease push, and checkouts for soro"
+keywords = ["git", "gix", "mirror", "submodule"]
+categories = ["development-tools"]
+autotests = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cap-lints", "warn"]
+
+[features]
+default = []
+push = ["ctl-git/push"]
+
+[dependencies]
+ctl-git.workspace = true
+soro-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,32 @@
+[package]
+name = "soro-forge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Batched forge probing, immutable repo ID tracking, mirror setup, and release sync for soro"
+keywords = ["github", "forge", "mirror", "graphql"]
+categories = ["api-bindings", "development-tools"]
+autotests = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cap-lints", "warn"]
+
+[features]
+default = []
+github = [
+  "ctl-forge/github-actions",
+  "ctl-forge/github-orgs",
+  "ctl-forge/github-repos",
+  "ctl-forge/github-graphql",
+]
+
+[dependencies]
+ctl-forge.workspace = true
+soro-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

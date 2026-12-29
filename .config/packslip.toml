@@ -1,0 +1,21 @@
+# Files mise installs for soro: the binary, shell completions, and usage spec.
+bin = ["soro"]
+
+# mise runs this on the first completion and caches it per version.
+[[resource]]
+kind = "completion"
+exec = ["soro", "completion", "{shell}"]
+shells = ["bash", "zsh", "fish", "powershell", "elvish"]
+
+# Usage spec packed into each release archive from `soro --usage-spec`.
+[[resource]]
+kind = "cli-spec"
+format = "usage"
+bin = "soro"
+archive = "share/usage/soro.kdl"
+
+# Tier 1 agent skill stub packed into each release archive from `soro skill --stub`.
+[[resource]]
+kind = "skill"
+name = "soro"
+archive = "share/skills/soro"

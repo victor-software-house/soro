@@ -13,6 +13,18 @@ allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "Unicode-3.0",
+    # subtle and aws-lc-sys (TLS via reqwest/rustls)
+    "BSD-3-Clause",
+    # aws-lc-rs, rustls-webpki, and untrusted (TLS via reqwest/rustls)
+    "ISC",
+    # aws-lc-sys 0.48 (TLS via reqwest/rustls)
+    "MIT-0",
+    # zlib-rs (flate2/gix-zlib) and foldhash (gix)
+    "Zlib",
+    # webpki-root-certs (CA roots via reqwest/rustls)
+    "CDLA-Permissive-2.0",
+    # cynic 3.14 (GitHub GraphQL via ctl-forge); file-level weak copyleft leaves soro MIT
+    "MPL-2.0",
 ]
 confidence-threshold = 0.93
 
@@ -46,6 +58,30 @@ deny = [
     { crate = "structural-convert", reason = "compose structs or use bok::Partial instead of shadow DTO mappers" },
     { crate = "struct-mapper", reason = "compose structs or use bok::Partial instead of shadow DTO mappers" },
     { crate = "frunk", reason = "compose structs or use bok::Partial instead of shadow DTO mappers" },
+    { crate = "ctl-git", wrappers = ["soro-git"], reason = "Git protocol and checkout operations stay isolated in soro-git" },
+    { crate = "gix", wrappers = ["ctl-git"], reason = "pure-Rust Git access stays isolated in ctl-git (and soro-git once added)" },
+    { crate = "ctl-forge", wrappers = ["soro-forge"], reason = "forge GraphQL and REST APIs stay isolated in soro-forge" },
+    { crate = "reqwest", wrappers = ["ctl-forge", "ctl-git"], reason = "HTTP/TLS stack stays isolated in ctl-forge and ctl-git" },
+    { crate = "unixd", wrappers = ["soro-daemon"], reason = "daemon runtime and socket transport stay isolated in soro-daemon" },
+    { crate = "unixd-os", wrappers = ["unixd", "unixd-cache", "unixd-protocol", "unixd-service", "unixd-tokio"], reason = "OS socket and flock helpers stay isolated behind unixd" },
+    { crate = "unixd-cache", wrappers = ["unixd"], reason = "daemon cache stays isolated behind unixd" },
+    { crate = "unixd-service", wrappers = ["unixd"], reason = "launchd and systemd service rendering stays isolated behind unixd" },
+    { crate = "tokio", wrappers = ["reqwest", "hyper", "hyper-rustls", "hyper-util", "js-sys", "tokio-rustls", "tokio-util", "tower", "unixd-tokio"], reason = "soro-core stays synchronous; tokio stays isolated to transport and daemon crates" },
+]
+skip = [
+    { crate = "hashbrown@0.16", reason = "clru 0.6.3 (via gix 0.91.0) requires hashbrown 0.16 while indexmap requires 0.17" },
+    { crate = "heck@0.4", reason = "ouroboros 0.18.5 (via cynic-codegen 3.14.0) requires heck 0.4 while clap_derive requires 0.5" },
+    { crate = "lock_api@0.4", reason = "parking_lot 0.12 (via prodash/gix 0.91.0) requires lock_api 0.4 while parking_lot 0.13 requires 0.5" },
+    { crate = "parking_lot@0.12", reason = "prodash 31.0.1 (via gix 0.91.0) requires parking_lot 0.12 while gix 0.91.0 requires 0.13" },
+    { crate = "parking_lot_core@0.9", reason = "parking_lot 0.12 (via prodash/gix 0.91.0) requires parking_lot_core 0.9 while parking_lot 0.13 requires 0.10" },
+    { crate = "redox_syscall@0.5", reason = "parking_lot_core 0.9 requires redox_syscall 0.5 while parking_lot_core 0.10 requires 0.9" },
+    { crate = "strsim@0.10", reason = "cynic-codegen 3.14.0 requires strsim 0.10 while darling_core 0.20.11 requires 0.11" },
+    { crate = "syn@2", reason = "cynic-codegen 3.14.0 and jni-sys-macros 0.4.1 (via rustls-platform-verifier) still require syn 2" },
+    { crate = "thiserror@1", reason = "cynic 3.14.0 (via ctl-forge) requires thiserror 1 while workspace crates use thiserror 2" },
+    { crate = "thiserror-impl@1", reason = "cynic 3.14.0 (via ctl-forge) requires thiserror-impl 1 while workspace crates use thiserror-impl 2" },
+    { crate = "windows-link@0.2", reason = "jiff 1.1.1, parking_lot_core, and windows-sys 0.61 require windows-link 0.2 while tokio 1.55 requires 0.101" },
+    { crate = "windows-link@0.100", reason = "jni 0.22.5 (via rustls-platform-verifier 0.7.1) requires windows-link 0.100 while tokio 1.55 requires 0.101" },
+    { crate = "windows-sys@0.61", reason = "errno, mio, socket2, tempfile, and gix-sec require windows-sys 0.61 while rustix 1.1.7 requires 0.101" },
 ]
 
 # Declarations repeated outside [workspace.dependencies], and unused entries.
