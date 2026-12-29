@@ -97,9 +97,36 @@ pub(super) struct GraphQlReleaseNode {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct GraphQlAssetConnection {
     #[serde(default)]
     pub(super) nodes: Vec<Option<GraphQlAssetNode>>,
+    #[serde(default, rename = "pageInfo")]
+    pub(super) cursor_page: Option<GraphQlCursorPage>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GraphQlAssetPageEnvelope {
+    #[serde(rename = "data")]
+    pub(super) payload: Option<GraphQlAssetPagePayload>,
+    #[serde(default)]
+    pub(super) errors: Vec<GraphQlErrorEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GraphQlAssetPagePayload {
+    pub(super) repository: Option<GraphQlAssetPageRepo>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GraphQlAssetPageRepo {
+    pub(super) release: Option<GraphQlAssetPageRelease>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct GraphQlAssetPageRelease {
+    pub(super) release_assets: Option<GraphQlAssetConnection>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,7 +149,7 @@ pub(super) fn build_batch_query(chunk: &[GitHubProbeTarget]) -> Result<String, F
         let rel_limit = target.release_limit.min(100);
         let rel_block = if rel_limit > 0 {
             format!(
-                r" releases(first: {rel_limit}, orderBy: {{ field: CREATED_AT, direction: DESC }}) {{ nodes {{ tagName releaseAssets(first: 100) {{ nodes {{ name }} }} }} }}"
+                r" releases(first: {rel_limit}, orderBy: {{ field: CREATED_AT, direction: DESC }}) {{ nodes {{ tagName releaseAssets(first: 100) {{ nodes {{ name }} pageInfo {{ hasNextPage endCursor }} }} }} }}"
             )
         } else {
             String::new()
@@ -150,6 +177,23 @@ pub(super) fn build_refs_page_query(
     let cursor_lit = json_string_literal(cursor)?;
     Ok(format!(
         r"query {{ repository(owner: {owner_lit}, name: {repo_lit}) {{ refs(refPrefix: {prefix_lit}, first: 100, after: {cursor_lit}) {{ nodes {{ name target {{ oid }} }} pageInfo {{ hasNextPage endCursor }} }} }} }}"
+    ))
+}
+
+pub(super) fn build_release_assets_page_query(
+    owner: &str,
+    repo: &str,
+    tag_name: &str,
+    cursor: &str,
+) -> Result<String, ForgeError> {
+    validate_slug_part(owner)?;
+    validate_slug_part(repo)?;
+    let owner_lit = json_string_literal(owner)?;
+    let repo_lit = json_string_literal(repo)?;
+    let tag_lit = json_string_literal(tag_name)?;
+    let cursor_lit = json_string_literal(cursor)?;
+    Ok(format!(
+        r"query {{ repository(owner: {owner_lit}, name: {repo_lit}) {{ release(tagName: {tag_lit}) {{ releaseAssets(first: 100, after: {cursor_lit}) {{ nodes {{ name }} pageInfo {{ hasNextPage endCursor }} }} }} }} }}"
     ))
 }
 

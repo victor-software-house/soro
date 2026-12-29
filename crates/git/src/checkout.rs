@@ -1,20 +1,18 @@
 //! Local Git ancestry, dirty checks, and checkout mode setup via `gix`.
 
+mod dirty;
+
 use std::{
-    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
 
 use bok::Builder;
-use ctl_git::gix::{
-    self, ObjectId,
-    objs::{self, Kind as ObjKind},
-};
+use ctl_git::gix::{self, ObjectId};
 use serde::Serialize;
 use soro_core::CheckoutMode;
 
-use crate::error::GitError;
+use crate::{checkout::dirty::check_repo_dirty, error::GitError};
 
 /// Inputs for creating or updating one local checkout.
 #[derive(Debug, Clone, Builder)]
@@ -25,7 +23,8 @@ pub struct CheckoutSpec<'a> {
     pub remote_url: &'a str,
     /// Checkout mode (`clone`, `submodule`, `bare`, or `remote`).
     pub mode: CheckoutMode,
-    /// Optional branch name written to `HEAD` when initializing.
+    /// Optional branch name written to `HEAD` when initializing or verified on
+    /// existing checkouts.
     pub branch: Option<&'a str>,
 }
 
@@ -42,7 +41,7 @@ pub enum CheckoutOutcome {
         /// Mode applied.
         mode: CheckoutMode,
     },
-    /// Existing checkout is clean and its `origin` URL is up to date.
+    /// Existing checkout is clean and its `origin` URL and branch match.
     Ready {
         /// Checkout directory path.
         path: PathBuf,
@@ -87,10 +86,11 @@ pub fn is_ancestor(
     Ok(false)
 }
 
-/// Reports whether the working tree at `repo_path` has modified, deleted, or
-/// untracked files.
+/// Reports whether the working tree or index at `repo_path` has staged,
+/// modified, deleted, or non-ignored untracked files.
 ///
-/// Bare repos always return `Ok(false)`.
+/// Bare repos always return `Ok(false)`. Submodule gitlink directories are
+/// excluded from the parent tree scan.
 ///
 /// # Errors
 ///
@@ -98,77 +98,47 @@ pub fn is_ancestor(
 /// status fails.
 pub fn is_worktree_dirty(repo_path: &Path) -> Result<bool, GitError> {
     let repo = open_repo(repo_path)?;
-    let Some(work_dir) = (!repo.is_bare()).then(|| repo.workdir()).flatten() else {
-        return Ok(false);
-    };
-    let index = repo.index_or_empty().map_err(|err| GitError::Object {
-        oid: String::from("HEAD"),
-        reason: format!("load git index: {err}"),
-    })?;
-
-    let mut tracked = BTreeMap::new();
-    for entry in index.entries() {
-        let rel = entry.path(&index).to_string();
-        tracked.insert(PathBuf::from(rel), entry.id);
-    }
-
-    let mut disk_files = Vec::new();
-    collect_worktree_files(work_dir, work_dir, &mut disk_files)?;
-
-    for rel in &disk_files {
-        if is_file_modified_or_untracked(&repo, work_dir, &tracked, rel)? {
-            return Ok(true);
-        }
-    }
-
-    Ok(disk_files.len() != tracked.len())
+    check_repo_dirty(&repo)
 }
 
-fn is_file_modified_or_untracked(
-    repo: &gix::Repository,
-    work_dir: &Path,
-    tracked: &BTreeMap<PathBuf, ObjectId>,
-    rel: &Path,
-) -> Result<bool, GitError> {
-    let Some(&expected_oid) = tracked.get(rel) else {
-        return Ok(true);
-    };
-    let abs = work_dir.join(rel);
-    let bytes = fs::read(&abs).map_err(|source| GitError::Io { path: abs, source })?;
-    let actual_oid =
-        objs::compute_hash(repo.object_hash(), ObjKind::Blob, &bytes).map_err(|err| {
-            GitError::Object {
-                oid: expected_oid.to_string(),
-                reason: err.to_string(),
-            }
-        })?;
-    Ok(actual_oid != expected_oid)
-}
-
-/// Reads the current `HEAD` commit hash of the exact repo at `repo_path`, if
-/// any.
+/// Reads the current `HEAD` commit hash of the exact repo at `repo_path`,
+/// returning `Ok(None)` only when `HEAD` is unborn.
 ///
 /// Opens `repo_path` directly without walking parent folders.
 ///
 /// # Errors
 ///
-/// Returns [`GitError::Object`] if `repo_path` is not a valid Git repo.
+/// Returns [`GitError::Object`] if `repo_path` is not a valid Git repo or if
+/// `HEAD` points to a missing or corrupt object.
 pub fn head_commit_hex(repo_path: &Path) -> Result<Option<String>, GitError> {
     let repo = open_repo(repo_path)?;
-    Ok(ctl_git::head_oid(&repo).ok().map(|oid| oid.to_string()))
+    let head = repo.head().map_err(|err| GitError::Object {
+        oid: String::from("HEAD"),
+        reason: err.to_string(),
+    })?;
+    if head.is_unborn() {
+        return Ok(None);
+    }
+    let oid = ctl_git::head_oid(&repo).map_err(|err| GitError::Object {
+        oid: String::from("HEAD"),
+        reason: err.to_string(),
+    })?;
+    Ok(Some(oid.to_string()))
 }
 
 /// Prepares a local checkout directory according to `spec.mode`.
 ///
 /// Never overwrites a dirty working tree: returns [`GitError::DirtyWorktree`]
-/// when an existing `clone` or `submodule` checkout has uncommitted or
-/// untracked files. Keeps the `origin` remote URL and optional branch `HEAD`
-/// aligned with `spec`.
+/// when an existing `clone` or `submodule` checkout has staged, modified, or
+/// untracked files. Keeps the `origin` remote URL aligned with `spec`, and
+/// checks or aligns symbolic `HEAD` when `spec.branch` is set.
 ///
 /// # Errors
 ///
-/// Returns [`GitError::DirtyWorktree`] for dirty working trees, or
-/// [`GitError::Io`] / [`GitError::Object`] on repo setup errors.
+/// Returns [`GitError::DirtyWorktree`] for dirty working trees,
+/// [`GitError::Protocol`] if an existing populated checkout is on a different
+/// branch than `spec.branch`, or [`GitError::Io`] / [`GitError::Object`] on
+/// repo setup errors.
 pub fn prepare_checkout(spec: &CheckoutSpec<'_>) -> Result<CheckoutOutcome, GitError> {
     match spec.mode {
         CheckoutMode::Remote => Ok(CheckoutOutcome::RemoteOnly),
@@ -223,14 +193,17 @@ fn prepare_worktree(
 ) -> Result<CheckoutOutcome, GitError> {
     let git_dir = target_dir.join(".git");
     if git_dir.exists() {
-        if is_worktree_dirty(target_dir)? {
+        let repo = open_repo(target_dir)?;
+        if check_repo_dirty(&repo)? {
             return Err(GitError::DirtyWorktree {
                 path: target_dir.to_path_buf(),
             });
         }
-        let repo = open_repo(target_dir)?;
         let config_path = repo.git_dir().join("config");
         sync_origin_config(&config_path, remote_url)?;
+        if let Some(want_branch) = branch {
+            align_worktree_branch(&repo, want_branch)?;
+        }
         return Ok(CheckoutOutcome::Ready {
             path: target_dir.to_path_buf(),
             mode,
@@ -251,6 +224,27 @@ fn prepare_worktree(
     Ok(CheckoutOutcome::Initialized {
         path: target_dir.to_path_buf(),
         mode,
+    })
+}
+
+fn align_worktree_branch(repo: &gix::Repository, want_branch: &str) -> Result<(), GitError> {
+    let head = repo.head().map_err(|err| GitError::Object {
+        oid: String::from("HEAD"),
+        reason: err.to_string(),
+    })?;
+    let want_full = format!("refs/heads/{want_branch}");
+    if head.is_unborn() {
+        return write_symbolic_head(&repo.git_dir().join("HEAD"), want_branch);
+    }
+    let current = head.referent_name().map(|name| name.as_bstr().to_string());
+    if current.as_deref() == Some(want_full.as_str()) {
+        return Ok(());
+    }
+    Err(GitError::Protocol {
+        message: format!(
+            "checkout is on `{}` instead of requested branch `{want_branch}`",
+            current.as_deref().unwrap_or("detached HEAD")
+        ),
     })
 }
 
@@ -333,33 +327,6 @@ fn upsert_origin_url(config: &str, remote_url: &str) -> String {
     let mut out = lines.join("\n");
     out.push('\n');
     out
-}
-
-fn collect_worktree_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), GitError> {
-    let entries = fs::read_dir(dir).map_err(|source| GitError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|source| GitError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        if entry.file_name() == ".git" {
-            continue;
-        }
-        let path = entry.path();
-        let meta = entry.metadata().map_err(|source| GitError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        if meta.is_dir() {
-            collect_worktree_files(root, &path, out)?;
-        } else if let Ok(rel) = path.strip_prefix(root) {
-            out.push(rel.to_path_buf());
-        }
-    }
-    Ok(())
 }
 
 fn open_repo(path: &Path) -> Result<gix::Repository, GitError> {

@@ -75,7 +75,7 @@ pub fn discover_upload_refs(request: &ProbeRequest<'_>) -> Result<RemoteRefSnaps
             message: err.without_url().to_string(),
         })?;
 
-    let secret = request.auth.map(auth_secret).unwrap_or_default();
+    let secrets = auth_secrets(request.auth);
     let info_url = format!("{base}/info/refs?service=git-upload-pack");
     let mut req = client
         .get(&info_url)
@@ -86,23 +86,23 @@ pub fn discover_upload_refs(request: &ProbeRequest<'_>) -> Result<RemoteRefSnaps
 
     let response = req.send().map_err(|err| GitError::Transport {
         phase: "GET info/refs",
-        message: redact(&err.without_url().to_string(), secret),
+        message: redact_all(&err.without_url().to_string(), &secrets),
     })?;
 
     let status = response.status();
     let bytes = response.bytes().map_err(|err| GitError::Transport {
         phase: "read info/refs response",
-        message: redact(&err.without_url().to_string(), secret),
+        message: redact_all(&err.without_url().to_string(), &secrets),
     })?;
     if status != StatusCode::OK {
         return Err(GitError::HttpStatus {
             phase: "GET info/refs",
             status: status.as_u16(),
-            message: redact(String::from_utf8_lossy(&bytes).trim(), secret),
+            message: redact_all(String::from_utf8_lossy(&bytes).trim(), &secrets),
         });
     }
 
-    parse_upload_pack_refs(&bytes, secret)
+    parse_upload_pack_refs(&bytes, &secrets)
 }
 
 pub(crate) fn encode_auth_header(auth: &HttpAuth) -> Result<HeaderValue, GitError> {
@@ -122,22 +122,36 @@ pub(crate) fn encode_auth_header(auth: &HttpAuth) -> Result<HeaderValue, GitErro
     Ok(header)
 }
 
-pub(crate) fn auth_secret(auth: &HttpAuth) -> &str {
-    match auth {
-        HttpAuth::Basic {
-            username: _,
-            secret,
+pub(crate) fn auth_secrets(auth: Option<&HttpAuth>) -> Vec<String> {
+    let Some(creds) = auth else {
+        return Vec::new();
+    };
+    match creds {
+        HttpAuth::Basic { username, secret } => {
+            let mut out = Vec::new();
+            if !secret.is_empty() {
+                out.push(secret.clone());
+            }
+            let encoded = STANDARD.encode(format!("{username}:{secret}"));
+            if !encoded.is_empty() {
+                out.push(encoded);
+            }
+            out
         }
-        | HttpAuth::Bearer(secret) => secret.as_str(),
+        HttpAuth::Bearer(secret) => (!secret.is_empty())
+            .then(|| vec![secret.clone()])
+            .unwrap_or_default(),
     }
 }
 
-pub(crate) fn redact(text: &str, secret: &str) -> String {
-    if secret.is_empty() {
-        text.to_owned()
-    } else {
-        text.replace(secret, "<redacted>")
+pub(crate) fn redact_all(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_owned();
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = out.replace(secret, "<redacted>");
+        }
     }
+    out
 }
 
 #[derive(Debug)]
@@ -146,7 +160,7 @@ pub(crate) enum PktLine {
     Payload(Vec<u8>),
 }
 
-pub(crate) fn parse_pkt_lines(input: &[u8], secret: &str) -> Result<Vec<PktLine>, GitError> {
+pub(crate) fn parse_pkt_lines(input: &[u8], secrets: &[String]) -> Result<Vec<PktLine>, GitError> {
     let mut out = Vec::new();
     let mut pos = 0_usize;
     while pos < input.len() {
@@ -157,7 +171,7 @@ pub(crate) fn parse_pkt_lines(input: &[u8], secret: &str) -> Result<Vec<PktLine>
             message: format!("non-utf8 pkt-line length: {err}"),
         })?;
         let len = usize::from_str_radix(len_str, 16).map_err(|err| GitError::Protocol {
-            message: redact(&format!("bad pkt-line hex `{len_str}`: {err}"), secret),
+            message: redact_all(&format!("bad pkt-line hex `{len_str}`: {err}"), secrets),
         })?;
         if len == 0 {
             out.push(PktLine::Flush);
@@ -192,8 +206,8 @@ pub(crate) fn encode_pkt_line(payload: &[u8], out: &mut Vec<u8>) -> Result<(), G
     Ok(())
 }
 
-fn parse_upload_pack_refs(body: &[u8], secret: &str) -> Result<RemoteRefSnapshot, GitError> {
-    let packets = parse_pkt_lines(body, secret)?;
+fn parse_upload_pack_refs(body: &[u8], secrets: &[String]) -> Result<RemoteRefSnapshot, GitError> {
+    let packets = parse_pkt_lines(body, secrets)?;
     let mut iter = packets.into_iter().peekable();
 
     match iter.next() {

@@ -133,6 +133,12 @@ fn gitmodules_round_trips_detects_drift_and_syncs_atomically() {
 
     let bad = parse_gitmodules(&path, &broken_gitmodules()).expect_err("missing url fails");
     assert_eq!(bad.code(), "soro.git.submodule", "missing url code");
+
+    let broken_path = dir.path().join("broken.gitmodules");
+    write_test_file(&broken_path, &broken_gitmodules());
+    let sync_err = sync_gitmodules_file(&broken_path, &expected)
+        .expect_err("corrupt .gitmodules must not be overwritten");
+    assert_eq!(sync_err.code(), "soro.git.submodule", "corrupt file error");
 }
 
 #[rstest]
@@ -262,6 +268,41 @@ fn local_gix_ancestry_and_checkout_modes_protect_dirty_trees() {
         "origin URL updated on existing clean repo"
     );
 
+    write_test_file(&clone_dir.join(".gitignore"), "ignored.log\n");
+    write_test_file(&clone_dir.join("ignored.log"), "build output\n");
+    let dirty_gitignore = prepare_checkout(
+        &CheckoutSpec::builder()
+            .target_dir(&clone_dir)
+            .remote_url("https://github.com/acme/demo-renamed.git")
+            .mode(CheckoutMode::Clone)
+            .build(),
+    )
+    .expect_err("untracked .gitignore itself makes repo dirty");
+    assert_eq!(
+        dirty_gitignore.code(),
+        "soro.git.dirty_worktree",
+        "untracked file makes tree dirty"
+    );
+    fs::remove_file(clone_dir.join(".gitignore")).expect("removes temp .gitignore");
+    write_test_file(&clone_dir.join(".git/info/exclude"), "ignored.log\n");
+    let ignored_ready = prepare_checkout(
+        &CheckoutSpec::builder()
+            .target_dir(&clone_dir)
+            .remote_url("https://github.com/acme/demo-renamed.git")
+            .mode(CheckoutMode::Clone)
+            .branch("trunk")
+            .build(),
+    )
+    .expect("excluded file does not trigger dirty error");
+    assert_eq!(
+        ignored_ready,
+        CheckoutOutcome::Ready {
+            path: clone_dir.clone(),
+            mode: CheckoutMode::Clone,
+        },
+        "clean checkout ignores excluded file"
+    );
+
     write_test_file(&clone_dir.join("local.rs"), "fn dirty() {}\n");
     let dirty_err = prepare_checkout(
         &CheckoutSpec::builder()
@@ -374,9 +415,9 @@ mod smart_http {
 
         Mock::given(method("GET"))
             .and(path("/acme/fail.git/info/refs"))
-            .respond_with(
-                ResponseTemplate::new(401).set_body_string("denied for token top-secret-token"),
-            )
+            .respond_with(ResponseTemplate::new(401).set_body_string(
+                "denied for token top-secret-token and eC1hY2Nlc3MtdG9rZW46dG9wLXNlY3JldC10b2tlbg==",
+            ))
             .mount(&server)
             .await;
 
@@ -394,9 +435,10 @@ mod smart_http {
         .expect("blocking join")
         .expect_err("401 returns error");
         assert_eq!(err.code(), "soro.git.http_status", "http status code");
-        assert!(
-            !err.to_string().contains("top-secret-token"),
-            "error message redacts secret"
+        assert_eq!(
+            err.to_string(),
+            "git http GET info/refs failed with status 401: denied for token <redacted> and <redacted>",
+            "error message redacts raw secret and base64 basic credential"
         );
     }
 

@@ -15,8 +15,9 @@ use soro_core::{GlobMatcher, UpstreamProbe};
 use crate::{
     error::ForgeError,
     github_probe::wire::{
-        GraphQlBatchEnvelope, GraphQlErrorEntry, GraphQlRefConnection, GraphQlRefPageEnvelope,
-        GraphQlRepoNode, RepoByIdResponse, build_batch_query, build_refs_page_query,
+        GraphQlAssetConnection, GraphQlAssetPageEnvelope, GraphQlBatchEnvelope, GraphQlErrorEntry,
+        GraphQlRefConnection, GraphQlRefPageEnvelope, GraphQlRepoNode, RepoByIdResponse,
+        build_batch_query, build_refs_page_query, build_release_assets_page_query,
     },
 };
 
@@ -227,6 +228,13 @@ async fn paginate_repo_refs(
     if let Some(conn) = node.tags.as_mut() {
         paginate_connection(client, &owner, &repo, "refs/tags/", conn).await?;
     }
+    if let Some(releases) = node.releases.as_mut() {
+        for rel in releases.nodes.iter_mut().flatten() {
+            if let Some(assets) = rel.release_assets.as_mut() {
+                paginate_release_assets(client, &owner, &repo, &rel.tag_name, assets).await?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -240,7 +248,12 @@ async fn paginate_connection(
     let mut pages = 0_usize;
     while let Some(page) = conn.cursor_page.as_ref().filter(|page| page.has_next_page) {
         let Some(cursor) = page.end_cursor.as_deref() else {
-            break;
+            return Err(ForgeError::GitHub(GitHubError::Decode {
+                operation: "probe_github_refs_page",
+                message: format!(
+                    "ref pagination for `{owner}/{repo}` `{ref_prefix}` omitted `endCursor`"
+                ),
+            }));
         };
         pages += 1;
         let next_conn = fetch_next_ref_page(client, owner, repo, ref_prefix, cursor, pages).await?;
@@ -248,6 +261,72 @@ async fn paginate_connection(
         conn.cursor_page = next_conn.cursor_page;
     }
     Ok(())
+}
+
+async fn paginate_release_assets(
+    client: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    tag_name: &str,
+    conn: &mut GraphQlAssetConnection,
+) -> Result<(), ForgeError> {
+    let mut pages = 0_usize;
+    while let Some(page) = conn.cursor_page.as_ref().filter(|page| page.has_next_page) {
+        let Some(cursor) = page.end_cursor.as_deref() else {
+            return Err(ForgeError::GitHub(GitHubError::Decode {
+                operation: "probe_github_release_assets_page",
+                message: format!(
+                    "asset pagination for `{owner}/{repo}` `{tag_name}` omitted `endCursor`"
+                ),
+            }));
+        };
+        pages += 1;
+        let next_conn =
+            fetch_next_assets_page(client, owner, repo, tag_name, cursor, pages).await?;
+        conn.nodes.extend(next_conn.nodes);
+        conn.cursor_page = next_conn.cursor_page;
+    }
+    Ok(())
+}
+
+async fn fetch_next_assets_page(
+    client: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    tag_name: &str,
+    cursor: &str,
+    page_number: usize,
+) -> Result<GraphQlAssetConnection, ForgeError> {
+    if page_number > MAX_REF_PAGES {
+        return Err(ForgeError::GitHub(GitHubError::Decode {
+            operation: "probe_github_release_assets_page",
+            message: format!(
+                "asset pagination for `{owner}/{repo}` `{tag_name}` exceeded {MAX_REF_PAGES} pages"
+            ),
+        }));
+    }
+    let query = build_release_assets_page_query(owner, repo, tag_name, cursor)?;
+    let bytes = send_graphql_query(client, "probe_github_release_assets_page", &query).await?;
+    let envelope: GraphQlAssetPageEnvelope = serde_json::from_slice(&bytes).map_err(|err| {
+        ForgeError::GitHub(GitHubError::Decode {
+            operation: "probe_github_release_assets_page",
+            message: err.to_string(),
+        })
+    })?;
+    check_graphql_errors("probe_github_release_assets_page", &envelope.errors)?;
+    envelope
+        .payload
+        .and_then(|payload| payload.repository)
+        .and_then(|repo_node| repo_node.release)
+        .and_then(|rel| rel.release_assets)
+        .ok_or_else(|| {
+            ForgeError::GitHub(GitHubError::Decode {
+                operation: "probe_github_release_assets_page",
+                message: format!(
+                    "asset pagination for `{owner}/{repo}` `{tag_name}` omitted `releaseAssets`"
+                ),
+            })
+        })
 }
 
 async fn fetch_next_ref_page(

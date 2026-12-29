@@ -1,6 +1,6 @@
 //! GitHub release creation and asset copy.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use bok::Builder;
 use ctl_forge::{
@@ -8,17 +8,29 @@ use ctl_forge::{
     github::{
         GitHubClient, GitHubError,
         generated::{
-            client::{ReposCreateReleaseParams, ReposUploadReleaseAssetParams},
+            client::ReposCreateReleaseParams,
             types::{ReposCreateReleaseBody, ReposCreateReleaseBodyMakeLatest},
         },
     },
 };
-use reqwest::{Client, Response, redirect::Policy};
+use reqwest::{
+    Client, Response, Url,
+    header::{CONTENT_TYPE, LOCATION},
+    redirect::Policy,
+};
 use serde::Serialize;
 use soro_core::GlobMatcher;
 use tokio::{sync::Semaphore, task::JoinSet};
 
 use crate::error::ForgeError;
+
+/// Default maximum asset size copied into memory (128 MiB). Set
+/// `max_asset_bytes` to `0` to disable the size cap explicitly.
+pub const DEFAULT_MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
+
+const MAX_DOWNLOAD_REDIRECTS: usize = 5;
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Controls whether a created mirror release becomes the latest release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -76,14 +88,18 @@ pub struct ReleaseSyncRequest<'a> {
     pub create_release: bool,
     /// Mirror release ID when `create_release` is false.
     pub existing_release_id: Option<i64>,
-    /// Host allowlist checked before asset download.
+    /// Optional explicit uploads host base URL (for example
+    /// `https://uploads.github.com`). When omitted, uses the `upload_url`
+    /// returned by GitHub or derives `https://uploads.<host>`.
+    pub uploads_base_url: Option<&'a str>,
+    /// Host allowlist checked before every asset download hop and upload.
     pub allowed_hosts: &'a AllowedHosts,
     /// Upstream release assets to filter and copy.
     pub assets: &'a [SourceReleaseAsset],
     /// Glob matcher picking which asset names to copy.
     pub asset_matcher: &'a GlobMatcher,
-    /// Max allowed bytes per asset (`0` means no cap).
-    #[bok(default)]
+    /// Max allowed bytes per asset (`0` disables the cap).
+    #[bok(default = DEFAULT_MAX_ASSET_BYTES)]
     pub max_asset_bytes: u64,
     /// Max asset copies to run at once.
     #[bok(default = 4_usize)]
@@ -107,25 +123,29 @@ struct AssetCopier {
     upload_client: GitHubClient,
     download_client: Client,
     allowed_hosts: AllowedHosts,
+    upload_endpoint: String,
     max_asset_bytes: u64,
 }
 
 /// Syncs one release and copies matched assets under a bounded worker cap.
 ///
 /// Upstream asset downloads use a dedicated credential-free HTTP client with
-/// redirects disabled, enforcing `max_asset_bytes` before buffering each chunk.
+/// bounded manual redirect validation against `allowed_hosts`, connect/read
+/// timeouts, and streaming `max_asset_bytes` enforcement before buffering.
+/// All spawned asset tasks are drained before returning any failure.
 ///
 /// # Errors
 ///
 /// Returns [`ForgeError::GitHub`] on API errors, [`ForgeError::Host`] on a
-/// blocked asset host, or [`ForgeError::AssetTooLarge`] if an asset exceeds
-/// `max_asset_bytes`.
+/// blocked download, redirect, or upload host, or [`ForgeError::AssetTooLarge`]
+/// if an asset exceeds `max_asset_bytes`.
 pub async fn sync_release(
     client: &GitHubClient,
     request: &ReleaseSyncRequest<'_>,
 ) -> Result<ReleaseSyncOutcome, ForgeError> {
-    let (release_id, created_release) = if request.create_release {
-        (create_mirror_release(client, request).await?, true)
+    let (release_id, created_release, returned_upload_url) = if request.create_release {
+        let (id, upload_url) = create_mirror_release(client, request).await?;
+        (id, true, upload_url)
     } else {
         let id = request.existing_release_id.ok_or_else(|| {
             ForgeError::GitHub(GitHubError::Decode {
@@ -136,8 +156,11 @@ pub async fn sync_release(
                 ),
             })
         })?;
-        (id, false)
+        (id, false, None)
     };
+
+    let upload_endpoint =
+        resolve_upload_endpoint(client, request, release_id, returned_upload_url.as_deref());
 
     let mut to_upload = Vec::new();
     let mut skipped_oversize = Vec::new();
@@ -154,6 +177,8 @@ pub async fn sync_release(
 
     let download_client = Client::builder()
         .redirect(Policy::none())
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(DOWNLOAD_READ_TIMEOUT)
         .build()
         .map_err(|source| {
             ForgeError::GitHub(GitHubError::Transport {
@@ -167,20 +192,13 @@ pub async fn sync_release(
         upload_client: client.clone(),
         download_client,
         allowed_hosts: request.allowed_hosts.clone(),
+        upload_endpoint,
         max_asset_bytes: request.max_asset_bytes,
     });
     let mut join_set = JoinSet::new();
     for asset in to_upload {
         let sem = Arc::clone(&permits);
         let worker = Arc::clone(&copier);
-        let upload_template = ReposUploadReleaseAssetParams {
-            label: None,
-            name: asset.name.clone(),
-            owner: request.owner.to_owned(),
-            release_id,
-            repo: request.repo.to_owned(),
-            body: None,
-        };
         join_set.spawn(async move {
             let _permit = sem.acquire_owned().await.map_err(|err| {
                 ForgeError::GitHub(GitHubError::Decode {
@@ -188,19 +206,30 @@ pub async fn sync_release(
                     message: err.to_string(),
                 })
             })?;
-            copy_single_asset(&worker, upload_template, &asset).await
+            copy_single_asset(&worker, &asset).await
         });
     }
 
     let mut uploaded_assets = Vec::new();
+    let mut first_error = None;
     while let Some(joined) = join_set.join_next().await {
-        let name = joined.map_err(|err| {
-            ForgeError::GitHub(GitHubError::Decode {
-                operation: "sync_release_join",
-                message: err.to_string(),
+        let result = joined
+            .map_err(|err| {
+                ForgeError::GitHub(GitHubError::Decode {
+                    operation: "sync_release_join",
+                    message: err.to_string(),
+                })
             })
-        })??;
-        uploaded_assets.push(name);
+            .and_then(|inner| inner);
+        match result {
+            Ok(name) => uploaded_assets.push(name),
+            Err(err) => {
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    if let Some(err) = first_error {
+        return Err(err);
     }
 
     uploaded_assets.sort();
@@ -217,7 +246,7 @@ pub async fn sync_release(
 async fn create_mirror_release(
     client: &GitHubClient,
     request: &ReleaseSyncRequest<'_>,
-) -> Result<i64, ForgeError> {
+) -> Result<(i64, Option<String>), ForgeError> {
     let params = ReposCreateReleaseParams {
         owner: request.owner.to_owned(),
         repo: request.repo.to_owned(),
@@ -241,7 +270,7 @@ async fn create_mirror_release(
             ));
         }
     };
-    created.id.ok_or_else(|| {
+    let id = created.id.ok_or_else(|| {
         ForgeError::GitHub(GitHubError::Decode {
             operation: "repos_create_release",
             message: format!(
@@ -249,12 +278,42 @@ async fn create_mirror_release(
                 request.tag
             ),
         })
-    })
+    })?;
+    Ok((id, created.upload_url))
+}
+
+fn resolve_upload_endpoint(
+    client: &GitHubClient,
+    request: &ReleaseSyncRequest<'_>,
+    release_id: i64,
+    returned_upload_url: Option<&str>,
+) -> String {
+    if let Some(base) = request.uploads_base_url {
+        let trimmed = base.trim_end_matches('/');
+        return format!(
+            "{trimmed}/repos/{}/{}/releases/{release_id}/assets",
+            request.owner, request.repo
+        );
+    }
+    if let Some(template) = returned_upload_url {
+        let stripped = template.split('{').next().unwrap_or(template);
+        if !stripped.is_empty() {
+            return stripped.to_owned();
+        }
+    }
+    let api_base = client.api_base_url().trim_end_matches('/');
+    let derived_base = api_base.strip_prefix("https://api.").map_or_else(
+        || api_base.to_owned(),
+        |rest| format!("https://uploads.{rest}"),
+    );
+    format!(
+        "{derived_base}/repos/{}/{}/releases/{release_id}/assets",
+        request.owner, request.repo
+    )
 }
 
 async fn copy_single_asset(
     copier: &AssetCopier,
-    mut upload: ReposUploadReleaseAssetParams,
     asset: &SourceReleaseAsset,
 ) -> Result<String, ForgeError> {
     let bytes = download_asset_bounded(
@@ -264,23 +323,28 @@ async fn copy_single_asset(
         copier.max_asset_bytes,
     )
     .await?;
-    upload.body = Some(bytes);
 
-    match copier
+    let upload_url = copier.allowed_hosts.validate_url(&copier.upload_endpoint)?;
+    let response = copier
         .upload_client
-        .rest()
-        .repos_upload_release_asset(upload)
+        .http_client()
+        .post(upload_url)
+        .query(&[("name", asset.name.as_str())])
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .body(bytes)
         .send()
         .await
-    {
-        Ok(_) => Ok(asset.name.clone()),
-        Err(err) => Err(ForgeError::GitHub(
-            copier
-                .upload_client
-                .map_rest_error("repos_upload_release_asset", err)
-                .await,
-        )),
-    }
+        .map_err(|source| {
+            ForgeError::GitHub(GitHubError::Transport {
+                operation: "upload_release_asset",
+                source: source.without_url(),
+            })
+        })?;
+    let _ = copier
+        .upload_client
+        .read_response_bytes("upload_release_asset", response)
+        .await?;
+    Ok(asset.name.clone())
 }
 
 async fn download_asset_bounded(
@@ -289,17 +353,37 @@ async fn download_asset_bounded(
     asset: &SourceReleaseAsset,
     max_asset_bytes: u64,
 ) -> Result<Vec<u8>, ForgeError> {
-    let validated_url = allowed_hosts.validate_url(&asset.download_url)?;
-    let mut response = download_client
-        .get(validated_url)
-        .send()
-        .await
-        .map_err(|source| {
-            ForgeError::GitHub(GitHubError::Transport {
+    let mut current_url = allowed_hosts.validate_url(&asset.download_url)?;
+    let mut response = send_download_hop(download_client, current_url.clone()).await?;
+
+    for _ in 0..MAX_DOWNLOAD_REDIRECTS {
+        if !response.status().is_redirection() {
+            break;
+        }
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|hdr| hdr.to_str().ok())
+            .ok_or_else(|| {
+                ForgeError::GitHub(GitHubError::Decode {
+                    operation: "download_release_asset",
+                    message: format!(
+                        "redirect HTTP {} for `{}` omitted Location header",
+                        response.status(),
+                        asset.name
+                    ),
+                })
+            })?;
+        let next_url = current_url.join(location).map_err(|err| {
+            ForgeError::GitHub(GitHubError::Decode {
                 operation: "download_release_asset",
-                source: source.without_url(),
+                message: format!("invalid redirect URL for `{}`: {err}", asset.name),
             })
         })?;
+        current_url = allowed_hosts.validate_url(next_url.as_str())?;
+        response = send_download_hop(download_client, current_url.clone()).await?;
+    }
+
     check_download_head(&response, &asset.name, max_asset_bytes)?;
 
     let mut bytes = Vec::new();
@@ -322,6 +406,15 @@ async fn download_asset_bounded(
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+async fn send_download_hop(download_client: &Client, url: Url) -> Result<Response, ForgeError> {
+    download_client.get(url).send().await.map_err(|source| {
+        ForgeError::GitHub(GitHubError::Transport {
+            operation: "download_release_asset",
+            source: source.without_url(),
+        })
+    })
 }
 
 fn check_download_head(

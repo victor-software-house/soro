@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     fmt::Write as _,
     fs::{self, File},
-    io::Write as _,
+    io::{ErrorKind, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -228,10 +228,20 @@ pub fn sync_gitmodules_file(
     gitmodules_path: &Path,
     entries: &BTreeMap<String, GitmodulesEntry>,
 ) -> Result<bool, GitError> {
-    let existing_raw = fs::read_to_string(gitmodules_path).ok();
+    let existing_raw = match fs::read_to_string(gitmodules_path) {
+        Ok(raw) => Some(raw),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(GitError::Io {
+                path: gitmodules_path.to_path_buf(),
+                source,
+            });
+        }
+    };
     let existing_parsed = existing_raw
         .as_deref()
-        .and_then(|raw| parse_gitmodules(gitmodules_path, raw).ok())
+        .map(|raw| parse_gitmodules(gitmodules_path, raw))
+        .transpose()?
         .unwrap_or_default();
 
     let mut merged = entries.clone();

@@ -18,7 +18,9 @@ use soro_core::SyncAction;
 
 use crate::{
     error::GitError,
-    probe::{PktLine, auth_secret, encode_auth_header, encode_pkt_line, parse_pkt_lines, redact},
+    probe::{
+        PktLine, auth_secrets, encode_auth_header, encode_pkt_line, parse_pkt_lines, redact_all,
+    },
 };
 
 const DEFAULT_PUSH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -184,17 +186,17 @@ fn delete_ref_with_lease(
     let base = base_url.as_str().trim_end_matches('/');
 
     let auth_header = encode_auth_header(ctx.auth)?;
-    let secret = auth_secret(ctx.auth);
+    let secrets = auth_secrets(Some(ctx.auth));
     let client = Client::builder()
         .redirect(Policy::none())
         .timeout(ctx.timeout)
         .build()
         .map_err(|err| GitError::Transport {
             phase: "build HTTP client",
-            message: redact(&err.without_url().to_string(), secret),
+            message: redact_all(&err.without_url().to_string(), &secrets),
         })?;
 
-    let advertised = fetch_receive_refs(&client, base, &auth_header, &ctx.user_agent, secret)?;
+    let advertised = fetch_receive_refs(&client, base, &auth_header, &ctx.user_agent, &secrets)?;
     let actual_oid = advertised.get(ref_name).copied().filter(|id| !id.is_null());
     if actual_oid != Some(expected_oid) {
         return Err(GitError::Push(PushError::RemoteAdvanced {
@@ -218,7 +220,7 @@ fn delete_ref_with_lease(
         base,
         auth_header,
         &ctx.user_agent,
-        secret,
+        &secrets,
         body,
         ref_name,
     )
@@ -229,7 +231,7 @@ fn fetch_receive_refs(
     base: &str,
     auth_header: &HeaderValue,
     user_agent: &str,
-    secret: &str,
+    secrets: &[String],
 ) -> Result<BTreeMap<String, ObjectId>, GitError> {
     let info_url = format!("{base}/info/refs?service=git-receive-pack");
     let info_resp = client
@@ -239,21 +241,21 @@ fn fetch_receive_refs(
         .send()
         .map_err(|err| GitError::Transport {
             phase: "GET info/refs",
-            message: redact(&err.without_url().to_string(), secret),
+            message: redact_all(&err.without_url().to_string(), secrets),
         })?;
     let status = info_resp.status();
     let info_bytes = info_resp.bytes().map_err(|err| GitError::Transport {
         phase: "read info/refs response",
-        message: redact(&err.without_url().to_string(), secret),
+        message: redact_all(&err.without_url().to_string(), secrets),
     })?;
     if status != StatusCode::OK {
         return Err(GitError::HttpStatus {
             phase: "GET info/refs",
             status: status.as_u16(),
-            message: redact(String::from_utf8_lossy(&info_bytes).trim(), secret),
+            message: redact_all(String::from_utf8_lossy(&info_bytes).trim(), secrets),
         });
     }
-    parse_receive_refs(&info_bytes, secret)
+    parse_receive_refs(&info_bytes, secrets)
 }
 
 fn post_delete_pack(
@@ -261,7 +263,7 @@ fn post_delete_pack(
     base: &str,
     auth_header: HeaderValue,
     user_agent: &str,
-    secret: &str,
+    secrets: &[String],
     body: Vec<u8>,
     ref_name: &str,
 ) -> Result<(), GitError> {
@@ -276,25 +278,28 @@ fn post_delete_pack(
         .send()
         .map_err(|err| GitError::Transport {
             phase: "POST git-receive-pack",
-            message: redact(&err.without_url().to_string(), secret),
+            message: redact_all(&err.without_url().to_string(), secrets),
         })?;
     let post_status = resp.status();
     let resp_bytes = resp.bytes().map_err(|err| GitError::Transport {
         phase: "read git-receive-pack response",
-        message: redact(&err.without_url().to_string(), secret),
+        message: redact_all(&err.without_url().to_string(), secrets),
     })?;
     if post_status != StatusCode::OK {
         return Err(GitError::HttpStatus {
             phase: "POST git-receive-pack",
             status: post_status.as_u16(),
-            message: redact(String::from_utf8_lossy(&resp_bytes).trim(), secret),
+            message: redact_all(String::from_utf8_lossy(&resp_bytes).trim(), secrets),
         });
     }
-    verify_delete_report(&resp_bytes, ref_name, secret)
+    verify_delete_report(&resp_bytes, ref_name, secrets)
 }
 
-fn parse_receive_refs(body: &[u8], secret: &str) -> Result<BTreeMap<String, ObjectId>, GitError> {
-    let packets = parse_pkt_lines(body, secret)?;
+fn parse_receive_refs(
+    body: &[u8],
+    secrets: &[String],
+) -> Result<BTreeMap<String, ObjectId>, GitError> {
+    let packets = parse_pkt_lines(body, secrets)?;
     let mut iter = packets.into_iter().peekable();
     match iter.next() {
         Some(PktLine::Payload(line))
@@ -337,16 +342,16 @@ fn parse_receive_refs(body: &[u8], secret: &str) -> Result<BTreeMap<String, Obje
     Ok(refs)
 }
 
-fn verify_delete_report(body: &[u8], ref_name: &str, secret: &str) -> Result<(), GitError> {
-    let packets = parse_pkt_lines(body, secret)?;
+fn verify_delete_report(body: &[u8], ref_name: &str, secrets: &[String]) -> Result<(), GitError> {
+    let packets = parse_pkt_lines(body, secrets)?;
     let mut ref_ok = false;
     for packet in packets {
         let PktLine::Payload(raw) = packet else {
             continue;
         };
-        let text = redact(
+        let text = redact_all(
             String::from_utf8_lossy(raw.strip_suffix(b"\n").unwrap_or(&raw)).trim(),
-            secret,
+            secrets,
         );
         match text.split_once(' ') {
             Some(("ok", ok_ref)) if ok_ref == ref_name => ref_ok = true,

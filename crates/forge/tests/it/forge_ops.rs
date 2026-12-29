@@ -61,7 +61,7 @@ mod github_tests {
     };
     use soro_forge::{
         AllowedHosts, DEFAULT_PROBE_CHUNK_SIZE, GitHubClient, GitHubConfig, GitHubProbeTarget,
-        MirrorSetupRequest, ReleaseMakeLatest, ReleaseSyncRequest, SourceReleaseAsset, Token,
+        MirrorSetupRequest, ReleaseMakeLatest, ReleaseSyncRequest, SourceReleaseAsset,
         TokenResolver, audit_mirror_rulesets, probe_github_batch, provision_mirror, sync_release,
     };
     use wiremock::{
@@ -80,7 +80,7 @@ mod github_tests {
             .api_base_url(server.uri())
             .graphql_url(format!("{}/graphql", server.uri()))
             .allowed_hosts(allowed.clone())
-            .token_resolver(TokenResolver::explicit(Token::new("ghp_synthetic_token")))
+            .token_resolver(TokenResolver::fixed("ghp_synthetic_token"))
             .build();
         let client = GitHubClient::new_with_env_urls(&config, None, None).expect("builds client");
         (client, allowed)
@@ -382,26 +382,35 @@ mod github_tests {
             .and(body_string_contains(r#""make_latest":"false""#))
             .respond_with(ResponseTemplate::new(201).set_body_json(json!({
                 "id": 9001,
-                "tag_name": "v1.0.0"
+                "tag_name": "v1.0.0",
+                "upload_url": format!("{}/uploads/repos/acme-mirrors/demo/releases/9001/assets{{?name,label}}", server.uri())
             })))
             .mount(&server)
             .await;
 
         Mock::given(method("GET"))
             .and(path("/downloads/demo.tar.gz"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/cdn/demo.tar.gz"))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/cdn/demo.tar.gz"))
             .and(header_exists("authorization"))
             .respond_with(ResponseTemplate::new(500).set_body_string("token leaked"))
             .mount(&server)
             .await;
 
         Mock::given(method("GET"))
-            .and(path("/downloads/demo.tar.gz"))
+            .and(path("/cdn/demo.tar.gz"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b"tarball-bytes".to_vec()))
             .mount(&server)
             .await;
 
         Mock::given(method("POST"))
-            .and(path("/repos/acme-mirrors/demo/releases/9001/assets"))
+            .and(path(
+                "/uploads/repos/acme-mirrors/demo/releases/9001/assets",
+            ))
             .and(query_param("name", "demo.tar.gz"))
             .respond_with(ResponseTemplate::new(201).set_body_json(json!({
                 "id": 33,

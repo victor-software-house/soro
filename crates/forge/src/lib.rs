@@ -28,6 +28,7 @@ pub use crate::{
         MirrorSetupRequest, ProvisionOutcome, RulesetAudit, audit_mirror_rulesets, provision_mirror,
     },
     releases::{
-        ReleaseMakeLatest, ReleaseSyncOutcome, ReleaseSyncRequest, SourceReleaseAsset, sync_release,
+        DEFAULT_MAX_ASSET_BYTES, ReleaseMakeLatest, ReleaseSyncOutcome, ReleaseSyncRequest,
+        SourceReleaseAsset, sync_release,
     },
 };
