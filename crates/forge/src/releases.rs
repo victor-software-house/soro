@@ -143,6 +143,9 @@ pub async fn sync_release(
     client: &GitHubClient,
     request: &ReleaseSyncRequest<'_>,
 ) -> Result<ReleaseSyncOutcome, ForgeError> {
+    let preliminary_endpoint = resolve_upload_endpoint(client, request, 0, None);
+    let _ = request.allowed_hosts.validate_url(&preliminary_endpoint)?;
+
     let (release_id, created_release, returned_upload_url) = if request.create_release {
         let (id, upload_url) = create_mirror_release(client, request).await?;
         (id, true, upload_url)
@@ -161,6 +164,7 @@ pub async fn sync_release(
 
     let upload_endpoint =
         resolve_upload_endpoint(client, request, release_id, returned_upload_url.as_deref());
+    let _ = request.allowed_hosts.validate_url(&upload_endpoint)?;
 
     let mut to_upload = Vec::new();
     let mut skipped_oversize = Vec::new();
@@ -302,10 +306,13 @@ fn resolve_upload_endpoint(
         }
     }
     let api_base = client.api_base_url().trim_end_matches('/');
-    let derived_base = api_base.strip_prefix("https://api.").map_or_else(
-        || api_base.to_owned(),
-        |rest| format!("https://uploads.{rest}"),
-    );
+    let derived_base = if let Some(rest) = api_base.strip_prefix("https://api.") {
+        format!("https://uploads.{rest}")
+    } else if let Some(root) = api_base.strip_suffix("/api/v3") {
+        format!("{root}/api/uploads")
+    } else {
+        api_base.to_owned()
+    };
     format!(
         "{derived_base}/repos/{}/{}/releases/{release_id}/assets",
         request.owner, request.repo

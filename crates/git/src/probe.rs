@@ -138,9 +138,8 @@ pub(crate) fn auth_secrets(auth: Option<&HttpAuth>) -> Vec<String> {
             }
             out
         }
-        HttpAuth::Bearer(secret) => (!secret.is_empty())
-            .then(|| vec![secret.clone()])
-            .unwrap_or_default(),
+        HttpAuth::Bearer(secret) if !secret.is_empty() => vec![secret.clone()],
+        HttpAuth::Bearer(_) => Vec::new(),
     }
 }
 

@@ -1,0 +1,7 @@
+# comment
+build/
+*.log
+!keep.log
+*.log
+/root-only.tmp
+sub/nested.tmp

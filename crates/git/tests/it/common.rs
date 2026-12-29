@@ -16,7 +16,18 @@ pub(crate) fn temp_workspace() -> TempDir {
 }
 
 pub(crate) fn write_test_file(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("creates parent directory");
+    }
     fs::write(path, content).expect("writes test file");
+}
+
+pub(crate) fn remove_test_dir(path: &Path) {
+    fs::remove_dir_all(path).expect("removes test directory");
+}
+
+pub(crate) fn remove_test_file(path: &Path) {
+    fs::remove_file(path).expect("removes test file");
 }
 
 pub(crate) fn write_commit(

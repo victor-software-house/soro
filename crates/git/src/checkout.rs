@@ -199,11 +199,11 @@ fn prepare_worktree(
                 path: target_dir.to_path_buf(),
             });
         }
-        let config_path = repo.git_dir().join("config");
-        sync_origin_config(&config_path, remote_url)?;
         if let Some(want_branch) = branch {
             align_worktree_branch(&repo, want_branch)?;
         }
+        let config_path = repo.git_dir().join("config");
+        sync_origin_config(&config_path, remote_url)?;
         return Ok(CheckoutOutcome::Ready {
             path: target_dir.to_path_buf(),
             mode,
@@ -232,20 +232,21 @@ fn align_worktree_branch(repo: &gix::Repository, want_branch: &str) -> Result<()
         oid: String::from("HEAD"),
         reason: err.to_string(),
     })?;
-    let want_full = format!("refs/heads/{want_branch}");
     if head.is_unborn() {
         return write_symbolic_head(&repo.git_dir().join("HEAD"), want_branch);
     }
+    let want_full = format!("refs/heads/{want_branch}");
     let current = head.referent_name().map(|name| name.as_bstr().to_string());
     if current.as_deref() == Some(want_full.as_str()) {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(GitError::Protocol {
+            message: format!(
+                "checkout is on `{}` instead of requested branch `{want_branch}`",
+                current.as_deref().unwrap_or("detached HEAD")
+            ),
+        })
     }
-    Err(GitError::Protocol {
-        message: format!(
-            "checkout is on `{}` instead of requested branch `{want_branch}`",
-            current.as_deref().unwrap_or("detached HEAD")
-        ),
-    })
 }
 
 fn write_symbolic_head(head_path: &Path, branch: &str) -> Result<(), GitError> {
