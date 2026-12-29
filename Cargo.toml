@@ -10,7 +10,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.0.0"
+version = "0.0.1"
 edition = "2024"
 rust-version = "1.101.0"
 license = "MIT"
@@ -52,11 +52,11 @@ serde = { version = "1.0.230", default-features = false, features = [
 serde_json = { version = "1.0.157", default-features = false, features = [
   "std",
 ] }
-soro-core = { path = "crates/core", version = "=0.0.0", default-features = false }
-soro-daemon = { path = "crates/daemon", version = "=0.0.0", default-features = false }
-soro-forge = { path = "crates/forge", version = "=0.0.0", default-features = false }
-soro-git = { path = "crates/git", version = "=0.0.0", default-features = false }
-soro-sdk = { path = "crates/sdk", version = "=0.0.0", default-features = false }
+soro-core = { path = "crates/core", version = "=0.0.1", default-features = false }
+soro-daemon = { path = "crates/daemon", version = "=0.0.1", default-features = false }
+soro-forge = { path = "crates/forge", version = "=0.0.1", default-features = false }
+soro-git = { path = "crates/git", version = "=0.0.1", default-features = false }
+soro-sdk = { path = "crates/sdk", version = "=0.0.1", default-features = false }
 tempfile = { version = "3.27.0", default-features = false }
 thiserror = { version = "2.0.24", default-features = false, features = [
   "std",
