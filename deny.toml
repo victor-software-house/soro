@@ -1,0 +1,59 @@
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+# RUSTSEC ids and yanked crates that cannot be upgraded yet. Not a lint-level downgrade.
+ignore = []
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.93
+
+[bans]
+# Two versions of one crate fail. A repository whose dependencies still need
+# two versions, after updating each to its latest release, adds a skip below
+# deny = [...]. It adds one entry per crate with the reason, and removes the
+# entry when the graph converges. An entry looks like this:
+# skip = [{ crate = "syn@2", reason = "<crate> <version>, the latest, requires syn 2" }]
+multiple-versions = "deny"
+wildcards = "deny"
+# Path dependencies carry no version; wildcards stay denied for the rest.
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+    { crate = "openssl", reason = "TLS is rustls" },
+    { crate = "native-tls", reason = "TLS is rustls" },
+    { crate = "miette", reason = "use thiserror 2 and annotate-snippets" },
+    { crate = "snafu", reason = "use thiserror 2 (avoids syn 2)" },
+    { crate = "color-eyre", reason = "use ctl-core and annotate-snippets" },
+    { crate = "ariadne", reason = "use annotate-snippets (shares anstyle)" },
+    { crate = "codespan-reporting", reason = "use annotate-snippets (shares anstyle)" },
+    { crate = "bon", reason = "use bok (builder feature, syn 3)" },
+    { crate = "typed-builder", reason = "use bok (builder feature, syn 3)" },
+    { crate = "derive_builder", reason = "use bok (builder feature, syn 3)" },
+    { crate = "strum", reason = "use bok (enum-str feature, syn 3)" },
+    { crate = "strum_macros", reason = "use bok (enum-str feature, syn 3)" },
+    { crate = "getset", reason = "use bok (getter feature, syn 3)" },
+    { crate = "derive-getters", reason = "use bok (getter feature, syn 3)" },
+    { crate = "o2o", reason = "compose structs or use bok::Partial instead of shadow DTO mappers" },
+    { crate = "structural-convert", reason = "compose structs or use bok::Partial instead of shadow DTO mappers" },
+    { crate = "struct-mapper", reason = "compose structs or use bok::Partial instead of shadow DTO mappers" },
+    { crate = "frunk", reason = "compose structs or use bok::Partial instead of shadow DTO mappers" },
+]
+
+# Declarations repeated outside [workspace.dependencies], and unused entries.
+[bans.workspace-dependencies]
+duplicates = "deny"
+unused = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

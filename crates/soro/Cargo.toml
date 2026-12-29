@@ -1,0 +1,18 @@
+[package]
+name = "soro"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Declarative multi-repo workspace catalog, mirror sync, task runner, and background daemon"
+keywords = ["git", "mirror", "workspace", "catalog", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cap-lints", "warn"]
+
+[lints]
+workspace = true
