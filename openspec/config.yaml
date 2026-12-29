@@ -1,6 +1,14 @@
 # OpenSpec reads the project context and the per-artifact rules from here.
 schema: spec-driven
 
+context: |
+  Every reference to a repository, pull request, commit, workflow run, file,
+  or tool must be a clickable reference-style Markdown link defined at the end
+  of the file.
+  Do not write bare URLs in prose, tables, or lists.
+  Write one sentence per line in plain prose under Flesch-Kincaid grade 8.
+  Keep public repository docs free of private repository names, hosts, or paths.
+
 # specs:budget fails a change file over its word budget. A word is a
 # whitespace-separated token, and a reference-style link definition does not
 # count. The budgets bound a change's scope: a change that outgrows one is
