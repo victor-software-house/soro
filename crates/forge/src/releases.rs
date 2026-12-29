@@ -306,13 +306,14 @@ fn resolve_upload_endpoint(
         }
     }
     let api_base = client.api_base_url().trim_end_matches('/');
-    let derived_base = if let Some(rest) = api_base.strip_prefix("https://api.") {
-        format!("https://uploads.{rest}")
-    } else if let Some(root) = api_base.strip_suffix("/api/v3") {
-        format!("{root}/api/uploads")
-    } else {
-        api_base.to_owned()
-    };
+    let derived_base = api_base.strip_prefix("https://api.").map_or_else(
+        || {
+            api_base
+                .strip_suffix("/api/v3")
+                .map_or_else(|| api_base.to_owned(), |root| format!("{root}/api/uploads"))
+        },
+        |rest| format!("https://uploads.{rest}"),
+    );
     format!(
         "{derived_base}/repos/{}/{}/releases/{release_id}/assets",
         request.owner, request.repo

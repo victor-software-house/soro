@@ -250,8 +250,10 @@ fn autocrlf_enabled(repo: &gix::Repository) -> bool {
     if snap.boolean("core.autocrlf") == Some(true) {
         return true;
     }
-    snap.string("core.autocrlf")
-        .is_some_and(|val| val.as_ref().eq_ignore_ascii_case(b"input"))
+    snap.string("core.autocrlf").is_some_and(|val| {
+        let bytes: &[u8] = val.as_ref();
+        bytes.eq_ignore_ascii_case(b"input")
+    })
 }
 
 fn has_staged_changes(
