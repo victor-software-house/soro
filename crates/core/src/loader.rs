@@ -250,17 +250,19 @@ impl LoadState {
         );
         validate_mirror_config(&mirror)?;
 
+        let checkout = entry.checkout.unwrap_or(self.out.manifest.catalog.checkout);
         let raw_rel = entry.path.as_deref().unwrap_or(key);
         let abs_checkout = normalize_path(&file_base_dir.join(raw_rel));
         let rel_path = abs_checkout
             .strip_prefix(&self.out.root_dir)
             .ok()
+            .filter(|rel| !rel.as_os_str().is_empty())
             .map(Path::to_path_buf)
+            .or_else(|| (checkout == CheckoutMode::Remote).then(|| PathBuf::from(key)))
             .ok_or_else(|| CoreError::InvalidManifest {
                 path: source_file.display().to_string(),
                 reason: format!("repo `{key}` checkout path `{raw_rel}` escapes the catalog root"),
             })?;
-        let checkout = entry.checkout.unwrap_or(self.out.manifest.catalog.checkout);
 
         Ok(ResolvedRepo {
             key: key.to_owned(),

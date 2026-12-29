@@ -87,6 +87,7 @@ fn evaluates_target_expressions(#[case] expr_src: &str, #[case] expected: bool) 
 #[case::dangling_not("!")]
 #[case::unexpected_and("&& a")]
 #[case::unexpected_rparen(")")]
+#[case::missing_operator_before_not("kernel!archived")]
 fn rejects_invalid_target_expressions(#[case] expr_src: &str) {
     let err = TargetExpr::parse(expr_src).expect_err("invalid expression rejected");
     assert_eq!(
@@ -112,6 +113,14 @@ fn rejects_deeply_nested_expressions_and_bad_globs() {
         not_err.code(),
         "soro.core.invalid_expression",
         "deep not error code"
+    );
+
+    let wide_chain = vec!["a"; 300].join(" && ");
+    let wide_err = TargetExpr::parse(&wide_chain).expect_err("oversize expression rejected");
+    assert_eq!(
+        wide_err.code(),
+        "soro.core.invalid_expression",
+        "oversize expression error code"
     );
 
     let bad_glob = TargetExpr::parse("name:[unclosed").expect_err("bad glob rejected");

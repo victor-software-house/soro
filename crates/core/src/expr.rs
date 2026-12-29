@@ -7,6 +7,9 @@ use crate::error::CoreError;
 /// Maximum nesting depth allowed for `!` and `(...)` in [`TargetExpr`].
 const MAX_EXPR_DEPTH: usize = 64;
 
+/// Maximum token count allowed in one [`TargetExpr`] to bound AST height.
+const MAX_EXPR_TOKENS: usize = 512;
+
 /// Repo data tested against a [`TargetExpr`].
 #[derive(Debug, Clone, Copy)]
 pub struct TargetSubject<'a> {
@@ -190,7 +193,14 @@ fn tokenize(input: &str) -> Result<Vec<Token>, CoreError> {
             _ => {
                 let start = index;
                 while let Some(&ch) = bytes.get(index) {
-                    if ch.is_ascii_whitespace() || matches!(ch, b'(' | b')' | b'&' | b'|') {
+                    let in_class = bytes
+                        .get(start..index)
+                        .and_then(|word| word.iter().rev().find(|b| matches!(**b, b'[' | b']')))
+                        == Some(&b'[');
+                    if ch.is_ascii_whitespace()
+                        || matches!(ch, b'(' | b')' | b'&' | b'|')
+                        || (ch == b'!' && !in_class)
+                    {
                         break;
                     }
                     index += 1;
@@ -207,6 +217,13 @@ fn tokenize(input: &str) -> Result<Vec<Token>, CoreError> {
                     lexeme: Lexeme::Word(word.to_owned()),
                 });
             }
+        }
+        if tokens.len() > MAX_EXPR_TOKENS {
+            return Err(CoreError::InvalidExpression {
+                expr: input.to_owned(),
+                offset: index,
+                reason: format!("expression exceeds maximum of {MAX_EXPR_TOKENS} tokens"),
+            });
         }
     }
     Ok(tokens)
