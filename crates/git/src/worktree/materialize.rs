@@ -70,6 +70,11 @@ pub(super) fn write_validated_index(
     })
 }
 
+pub(super) struct TargetTreePaths {
+    pub(super) all: BTreeSet<PathBuf>,
+    pub(super) gitlinks: BTreeSet<PathBuf>,
+}
+
 pub(super) fn collect_head_tree_paths(
     repo: &gix::Repository,
 ) -> Result<BTreeSet<PathBuf>, GitError> {
@@ -94,17 +99,19 @@ pub(super) fn collect_head_tree_paths(
         })?
         .detach();
     let mut paths = BTreeSet::new();
-    collect_tree_paths_rec(repo, tree_oid, Path::new(""), &mut paths)?;
+    let mut gitlinks = BTreeSet::new();
+    collect_tree_paths_rec(repo, tree_oid, Path::new(""), &mut paths, &mut gitlinks)?;
     Ok(paths)
 }
 
 pub(super) fn collect_validated_tree_paths(
     repo: &gix::Repository,
     tree_oid: ObjectId,
-) -> Result<BTreeSet<PathBuf>, GitError> {
-    let mut paths = BTreeSet::new();
-    collect_tree_paths_rec(repo, tree_oid, Path::new(""), &mut paths)?;
-    Ok(paths)
+) -> Result<TargetTreePaths, GitError> {
+    let mut all = BTreeSet::new();
+    let mut gitlinks = BTreeSet::new();
+    collect_tree_paths_rec(repo, tree_oid, Path::new(""), &mut all, &mut gitlinks)?;
+    Ok(TargetTreePaths { all, gitlinks })
 }
 
 fn collect_tree_paths_rec(
@@ -112,6 +119,7 @@ fn collect_tree_paths_rec(
     tree_oid: ObjectId,
     rel_dir: &Path,
     out: &mut BTreeSet<PathBuf>,
+    gitlinks: &mut BTreeSet<PathBuf>,
 ) -> Result<(), GitError> {
     let tree = repo.find_tree(tree_oid).map_err(|err| GitError::Object {
         oid: tree_oid.to_string(),
@@ -125,8 +133,14 @@ fn collect_tree_paths_rec(
         let name = validate_tree_entry_name(entry.filename())?;
         let rel = rel_dir.join(name);
         match entry.mode().kind() {
-            EntryKind::Tree => collect_tree_paths_rec(repo, entry.oid().to_owned(), &rel, out)?,
-            EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link | EntryKind::Commit => {
+            EntryKind::Tree => {
+                collect_tree_paths_rec(repo, entry.oid().to_owned(), &rel, out, gitlinks)?;
+            }
+            EntryKind::Commit => {
+                gitlinks.insert(rel.clone());
+                out.insert(rel);
+            }
+            EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
                 out.insert(rel);
             }
         }
@@ -273,9 +287,12 @@ fn ensure_real_directory(abs: &Path) -> Result<(), GitError> {
 pub(super) fn preflight_dir_replacements(
     workdir: &Path,
     old_paths: &BTreeSet<PathBuf>,
-    new_paths: &BTreeSet<PathBuf>,
+    target: &TargetTreePaths,
 ) -> Result<(), GitError> {
-    for rel in new_paths {
+    for rel in &target.all {
+        if target.gitlinks.contains(rel) || has_symlinked_ancestor(workdir, rel) {
+            continue;
+        }
         let abs = workdir.join(rel);
         let Ok(meta) = abs.symlink_metadata() else {
             continue;
@@ -290,6 +307,18 @@ pub(super) fn preflight_dir_replacements(
         }
     }
     Ok(())
+}
+
+fn has_symlinked_ancestor(workdir: &Path, rel: &Path) -> bool {
+    rel.ancestors()
+        .skip(1)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .any(|parent| {
+            workdir
+                .join(parent)
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+        })
 }
 
 fn dir_has_untracked_entries(

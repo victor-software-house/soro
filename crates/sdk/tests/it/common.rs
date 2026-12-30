@@ -212,8 +212,8 @@ pub(crate) fn stage_sync_and_probe_fixture() -> SyncProbeFixture {
 
     let ws = dir.path().join("ws");
     fs::create_dir_all(&ws).expect("mkdir ws");
-    let up_a_str = up_a.display().to_string();
-    let up_b_str = up_b.display().to_string();
+    let alpha_url = up_a.display().to_string();
+    let beta_url = up_b.display().to_string();
     let manifest = [
         "schema: 1".to_owned(),
         "catalog:".to_owned(),
@@ -226,13 +226,13 @@ pub(crate) fn stage_sync_and_probe_fixture() -> SyncProbeFixture {
         r#"    - "true""#.to_owned(),
         "repos:".to_owned(),
         "  bare_a:".to_owned(),
-        format!("    upstream: {up_a_str}"),
+        format!("    upstream: {alpha_url}"),
         "    checkout: bare".to_owned(),
         "  branch_b:".to_owned(),
-        format!("    upstream: {up_b_str}"),
+        format!("    upstream: {beta_url}"),
         "    pin: dev".to_owned(),
         "  detached_a:".to_owned(),
-        format!("    upstream: {up_a_str}"),
+        format!("    upstream: {alpha_url}"),
         format!("    pin: {rev_a}"),
     ]
     .join("\n");
@@ -248,7 +248,7 @@ pub(crate) fn stage_sync_and_probe_fixture() -> SyncProbeFixture {
         "  checkout: clone".to_owned(),
         "repos:".to_owned(),
         "  branch_b:".to_owned(),
-        format!("    upstream: {up_b_str}"),
+        format!("    upstream: {beta_url}"),
         "  cached_broken:".to_owned(),
         format!("    upstream: {missing_str}"),
         "    path: branch_b".to_owned(),

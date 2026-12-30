@@ -13,7 +13,41 @@ use soro_sdk::{
     sync_catalog,
 };
 
-use crate::common::stage_sync_and_probe_fixture;
+use crate::common::{SyncProbeFixture, stage_sync_and_probe_fixture};
+
+fn locked_entry(upstream: String, branch: &str) -> LockedRepo {
+    LockedRepo {
+        repo_id: None,
+        upstream,
+        default_branch: Some("main".to_owned()),
+        checkout_rev: None,
+        branches: BTreeMap::from([(branch.to_owned(), "0".repeat(40))]),
+        tags: LockedTags::default(),
+        releases: LockedReleases::default(),
+        provisioned: None,
+        status: RepoLockStatus::Active,
+    }
+}
+
+fn build_probe_lock(fixture: &SyncProbeFixture) -> CatalogLock {
+    CatalogLock {
+        schema: LOCK_SCHEMA_VERSION,
+        repos: BTreeMap::from([
+            (
+                "branch_b".to_owned(),
+                locked_entry(fixture.up_b.display().to_string(), "dev"),
+            ),
+            (
+                "cached_broken".to_owned(),
+                locked_entry(fixture.missing_up.display().to_string(), "dev"),
+            ),
+            (
+                "uncached_broken".to_owned(),
+                locked_entry(fixture.missing_up.display().to_string(), "main"),
+            ),
+        ]),
+    }
+}
 
 #[tokio::test]
 async fn sync_catalog_covers_bare_branch_detached_and_probe_fallbacks() {
@@ -39,53 +73,7 @@ async fn sync_catalog_covers_bare_branch_detached_and_probe_fallbacks() {
     assert!(second.repos.iter().all(|row| row.action == "updated"));
 
     let probe_catalog = load_catalog(&fixture.probe_path).expect("loads probe catalog");
-    let lock = CatalogLock {
-        schema: LOCK_SCHEMA_VERSION,
-        repos: BTreeMap::from([
-            (
-                "branch_b".to_owned(),
-                LockedRepo {
-                    repo_id: None,
-                    upstream: fixture.up_b.display().to_string(),
-                    default_branch: Some("main".to_owned()),
-                    checkout_rev: None,
-                    branches: BTreeMap::from([("dev".to_owned(), "0".repeat(40))]),
-                    tags: LockedTags::default(),
-                    releases: LockedReleases::default(),
-                    provisioned: None,
-                    status: RepoLockStatus::Active,
-                },
-            ),
-            (
-                "cached_broken".to_owned(),
-                LockedRepo {
-                    repo_id: None,
-                    upstream: fixture.missing_up.display().to_string(),
-                    default_branch: Some("main".to_owned()),
-                    checkout_rev: None,
-                    branches: BTreeMap::from([("dev".to_owned(), "0".repeat(40))]),
-                    tags: LockedTags::default(),
-                    releases: LockedReleases::default(),
-                    provisioned: None,
-                    status: RepoLockStatus::Active,
-                },
-            ),
-            (
-                "uncached_broken".to_owned(),
-                LockedRepo {
-                    repo_id: None,
-                    upstream: fixture.missing_up.display().to_string(),
-                    default_branch: Some("main".to_owned()),
-                    checkout_rev: None,
-                    branches: BTreeMap::from([("main".to_owned(), "0".repeat(40))]),
-                    tags: LockedTags::default(),
-                    releases: LockedReleases::default(),
-                    provisioned: None,
-                    status: RepoLockStatus::Active,
-                },
-            ),
-        ]),
-    };
+    let lock = build_probe_lock(&fixture);
 
     let keys: BTreeSet<String> = probe_catalog.repos.keys().cloned().collect();
     let report = probe_live_branch_tips(&probe_catalog, &lock, &keys).await;

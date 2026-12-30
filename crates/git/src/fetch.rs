@@ -216,12 +216,12 @@ fn copy_missing_objects(
     tips: &BTreeSet<ObjectId>,
 ) -> Result<usize, GitError> {
     let mut visited = BTreeSet::new();
-    let mut verified = BTreeSet::new();
+    let mut cache = ClosureCache::from_existing_refs(dst);
     let mut stack: Vec<ObjectId> = tips.iter().copied().collect();
     let mut pending_write: Vec<ObjectId> = Vec::new();
 
     while let Some(oid) = stack.pop() {
-        if !visited.insert(oid) || is_object_closure_present(dst, oid, &mut verified) {
+        if !visited.insert(oid) || is_object_closure_present(dst, oid, &mut cache) {
             continue;
         }
         let obj = src.find_object(oid).map_err(|err| GitError::Object {
@@ -255,25 +255,96 @@ fn copy_missing_objects(
     Ok(written)
 }
 
+pub(super) struct ClosureCache {
+    verified: BTreeSet<ObjectId>,
+    incomplete: BTreeSet<ObjectId>,
+}
+
+impl ClosureCache {
+    pub(super) fn from_existing_refs(repo: &gix::Repository) -> Self {
+        let mut verified = BTreeSet::new();
+        if let Ok(platform) = repo.references()
+            && let Ok(iter) = platform.all()
+        {
+            for reference in iter.flatten() {
+                if let Some(id) = reference.try_id()
+                    && repo.objects.exists(&id.detach())
+                {
+                    verified.insert(id.detach());
+                }
+            }
+        }
+        Self {
+            verified,
+            incomplete: BTreeSet::new(),
+        }
+    }
+}
+
 pub(super) fn is_object_closure_present(
     repo: &gix::Repository,
     root_oid: ObjectId,
-    verified: &mut BTreeSet<ObjectId>,
+    cache: &mut ClosureCache,
 ) -> bool {
+    if cache.verified.contains(&root_oid) {
+        return true;
+    }
+    if cache.incomplete.contains(&root_oid) {
+        return false;
+    }
     let mut visited = BTreeSet::new();
     let mut stack = vec![root_oid];
     while let Some(oid) = stack.pop() {
-        if verified.contains(&oid) || !visited.insert(oid) {
+        if cache.verified.contains(&oid) || !visited.insert(oid) {
             continue;
         }
-        let Ok(obj) = repo.find_object(oid) else {
-            return false;
-        };
-        if queue_object_children(repo, oid, obj.kind, &mut stack).is_err() {
+        if cache.incomplete.contains(&oid) || !verify_object_and_queue(repo, oid, &mut stack) {
+            cache.incomplete.insert(root_oid);
             return false;
         }
     }
-    verified.append(&mut visited);
+    cache.verified.append(&mut visited);
+    true
+}
+
+fn verify_object_and_queue(
+    repo: &gix::Repository,
+    oid: ObjectId,
+    stack: &mut Vec<ObjectId>,
+) -> bool {
+    let Ok(obj) = repo.find_object(oid) else {
+        return false;
+    };
+    match obj.kind {
+        ObjKind::Blob => true,
+        ObjKind::Tag => queue_tag_target(repo, oid, stack).is_ok(),
+        ObjKind::Commit => queue_commit_children(repo, oid, stack).is_ok(),
+        ObjKind::Tree => verify_tree_and_queue_subtrees(repo, oid, stack),
+    }
+}
+
+fn verify_tree_and_queue_subtrees(
+    repo: &gix::Repository,
+    oid: ObjectId,
+    stack: &mut Vec<ObjectId>,
+) -> bool {
+    let Ok(tree) = repo.find_tree(oid) else {
+        return false;
+    };
+    for entry_res in tree.iter() {
+        let Ok(entry) = entry_res else {
+            return false;
+        };
+        match entry.mode().kind() {
+            EntryKind::Tree => stack.push(entry.oid().to_owned()),
+            EntryKind::Commit => {}
+            EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
+                if !repo.objects.exists(entry.oid()) {
+                    return false;
+                }
+            }
+        }
+    }
     true
 }
 

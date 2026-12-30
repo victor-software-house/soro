@@ -142,13 +142,13 @@ pub fn checkout_worktree_ref(
     // Validate tree path components, checkout filters, and index state before
     // mutating any files on disk.
     let index_state = build_validated_index(&repo, tree_oid)?;
-    let new_paths = collect_validated_tree_paths(&repo, tree_oid)?;
-    ensure_no_unsupported_checkout_filters(&repo, tree_oid, &new_paths)?;
-    preflight_dir_replacements(workdir, &old_paths, &new_paths)?;
+    let target_paths = collect_validated_tree_paths(&repo, tree_oid)?;
+    ensure_no_unsupported_checkout_filters(&repo, tree_oid, &target_paths.all)?;
+    preflight_dir_replacements(workdir, &old_paths, &target_paths)?;
 
     // Remove stale paths before writing so directory/file/symlink replacements
     // never collide.
-    remove_stale_paths(workdir, &old_paths, &new_paths)?;
+    remove_stale_paths(workdir, &old_paths, &target_paths.all)?;
     let mut written = BTreeSet::new();
     materialize_tree(&repo, tree_oid, workdir, Path::new(""), &mut written)?;
     write_validated_index(&repo, tree_oid, index_state)?;

@@ -14,7 +14,7 @@ use reqwest::{
 };
 
 use super::{
-    FetchOutcome, FetchRequest, apply_fetched_refs, is_object_closure_present,
+    ClosureCache, FetchOutcome, FetchRequest, apply_fetched_refs, is_object_closure_present,
     pack_unpack::unpack_pack_into_repo,
 };
 use crate::{
@@ -82,10 +82,10 @@ fn collect_missing_wants(
     snapshot: &RemoteRefSnapshot,
 ) -> Result<Vec<ObjectId>, GitError> {
     let mut wants = BTreeSet::new();
-    let mut verified = BTreeSet::new();
+    let mut cache = ClosureCache::from_existing_refs(dst);
     for hex in snapshot.branches.values().chain(snapshot.tags.values()) {
         let oid = parse_oid(hex)?;
-        if !is_object_closure_present(dst, oid, &mut verified) {
+        if !is_object_closure_present(dst, oid, &mut cache) {
             wants.insert(oid);
         }
     }

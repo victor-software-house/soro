@@ -79,8 +79,8 @@ fn checkout_rejects_gitattributes_external_filter_and_bare_repo_and_unknown_ref(
         checkout_worktree_ref(&clone_dir, "origin", CheckoutTarget::Branch("nonexistent"))
             .expect_err("unknown branch fails");
     assert!(
-        matches!(missing_err, GitError::Object { oid: _, reason: _ }),
-        "expected object error for unknown branch, got {missing_err:?}"
+        matches!(missing_err, GitError::Protocol { message: _ }),
+        "expected protocol error for unknown branch, got {missing_err:?}"
     );
 }
 
