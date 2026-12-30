@@ -1,5 +1,4 @@
-//! Pure-Rust ref resolution, fast-forward checkout, tree materialization, and
-//! `.git/index` writing built on `ctl_git::gix`.
+//! Pure-Rust ref lookup, checkout, tree writes, and `.git/index` updates.
 
 mod materialize;
 
@@ -8,15 +7,21 @@ use std::{collections::BTreeSet, path::Path};
 use ctl_git::gix::{
     self, ObjectId,
     refs::{
-        FullName, Target, TargetRef,
+        Target, TargetRef,
         transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog},
     },
 };
 
 use self::materialize::{
-    collect_head_tree_paths, materialize_tree, remove_stale_paths, write_tree_index,
+    build_validated_index, collect_head_tree_paths, collect_validated_tree_paths,
+    ensure_no_unsupported_checkout_filters, materialize_tree, remove_stale_paths,
+    write_validated_index,
 };
-use crate::{checkout::is_ancestor, error::GitError};
+use crate::{
+    checkout::{is_ancestor, is_worktree_dirty},
+    error::GitError,
+    repo_io::{open_repo, parse_full_name},
+};
 
 /// Target ref or commit selected for [`checkout_worktree_ref`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,14 +90,17 @@ pub fn ref_exists(repo_dir: &Path, full_ref: &str) -> Result<bool, GitError> {
     Ok(found.is_some())
 }
 
-/// Checks out `target` into the working tree at `repo_dir`, fast-forwarding
-/// existing local branches safely and writing `.git/index` in pure Rust.
+/// Checks out `target` into the working tree at `repo_dir`.
+///
+/// Refuses dirty working trees and non-fast-forward local branch updates.
+/// Validates tree paths and writes `.git/index` in pure Rust.
 ///
 /// # Errors
 ///
-/// Returns [`GitError::Protocol`] if the target ref is missing or would not
-/// fast-forward, or [`GitError::Object`] / [`GitError::Io`] on object or disk
-/// errors.
+/// Returns [`GitError::DirtyWorktree`] when local edits exist.
+/// Fails with [`GitError::Protocol`] for missing refs, non-fast-forward
+/// branches, unsafe paths, or unsupported checkout filters.
+/// Reports [`GitError::Object`] or [`GitError::Io`] on object or disk errors.
 pub fn checkout_worktree_ref(
     repo_dir: &Path,
     remote_name: &str,
@@ -105,6 +113,11 @@ pub fn checkout_worktree_ref(
             repo_dir.display()
         ),
     })?;
+    if is_worktree_dirty(repo_dir)? {
+        return Err(GitError::DirtyWorktree {
+            path: repo_dir.to_path_buf(),
+        });
+    }
 
     let (branch_opt, target_oid) = resolve_checkout_target(&repo, repo_dir, remote_name, target)?;
     if let Some(branch) = branch_opt.as_deref() {
@@ -126,10 +139,18 @@ pub fn checkout_worktree_ref(
         })?
         .detach();
 
-    let mut new_paths = BTreeSet::new();
-    materialize_tree(&repo, tree_oid, workdir, Path::new(""), &mut new_paths)?;
+    // Validate tree path components, checkout filters, and index state before
+    // mutating any files on disk.
+    let index_state = build_validated_index(&repo, tree_oid)?;
+    let new_paths = collect_validated_tree_paths(&repo, tree_oid)?;
+    ensure_no_unsupported_checkout_filters(&repo, tree_oid, &new_paths)?;
+
+    // Remove stale paths before writing so directory/file/symlink replacements
+    // never collide.
     remove_stale_paths(workdir, &old_paths, &new_paths)?;
-    write_tree_index(&repo, tree_oid)?;
+    let mut written = BTreeSet::new();
+    materialize_tree(&repo, tree_oid, workdir, Path::new(""), &mut written)?;
+    write_validated_index(&repo, tree_oid, index_state)?;
     update_head_and_branch(&repo, branch_opt.as_deref(), target_oid)?;
 
     Ok(CheckoutRefOutcome {
@@ -301,12 +322,6 @@ fn update_head_and_branch(
     Ok(())
 }
 
-fn parse_full_name(name: &str) -> Result<FullName, GitError> {
-    FullName::try_from(name.to_owned()).map_err(|err| GitError::Protocol {
-        message: format!("invalid git ref `{name}`: {err}"),
-    })
-}
-
 fn peel_to_commit_id(
     reference: &mut gix::Reference<'_>,
     label: &str,
@@ -316,17 +331,4 @@ fn peel_to_commit_id(
         reason: err.to_string(),
     })?;
     Ok(commit.id().detach())
-}
-
-fn open_repo(path: &Path) -> Result<gix::Repository, GitError> {
-    let mut repo = gix::open(path).map_err(|err| GitError::Object {
-        oid: String::from("HEAD"),
-        reason: format!("open repo {}: {err}", path.display()),
-    })?;
-    if repo.committer().is_none() {
-        let mut cfg = repo.config_snapshot_mut();
-        let _ = cfg.set_raw_value(&"user.name", "soro");
-        let _ = cfg.set_raw_value(&"user.email", "soro@local");
-    }
-    Ok(repo)
 }

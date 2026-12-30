@@ -13,6 +13,8 @@ use crate::error::GitError;
 
 const PACK_HEADER_LEN: usize = 12;
 const SHA1_LEN: usize = 20;
+const MAX_PACK_OBJECT_BYTES: usize = 256 * 1024 * 1024;
+const INITIAL_INFLATE_CAP: usize = 64 * 1024;
 
 const OBJ_COMMIT: u8 = 1;
 const OBJ_TREE: u8 = 2;
@@ -31,8 +33,7 @@ struct PackDecoder<'a> {
     pack: &'a [u8],
     content_end: usize,
     pos: usize,
-    by_offset: BTreeMap<usize, DecodedObject>,
-    by_oid: BTreeMap<ObjectId, usize>,
+    by_offset: BTreeMap<usize, ObjectId>,
 }
 
 /// Unpacks a verified Git packfile v2 buffer into `repo`'s object store.
@@ -50,7 +51,6 @@ pub(super) fn unpack_pack_into_repo(
         content_end: pack.len().saturating_sub(SHA1_LEN),
         pos: PACK_HEADER_LEN,
         by_offset: BTreeMap::new(),
-        by_oid: BTreeMap::new(),
     };
     let mut written = 0_usize;
 
@@ -67,8 +67,7 @@ pub(super) fn unpack_pack_into_repo(
                 oid: format!("pack@{entry_offset}"),
                 reason: format!("write unpacked object: {err}"),
             })?;
-        decoder.by_oid.insert(oid, entry_offset);
-        decoder.by_offset.insert(entry_offset, entry);
+        decoder.by_offset.insert(entry_offset, oid);
         written += 1;
     }
     Ok(written)
@@ -119,17 +118,16 @@ impl PackDecoder<'_> {
                     message: "OFS_DELTA negative base offset underflow".to_owned(),
                 })?;
         let delta = inflate_entry(self.pack, self.content_end, &mut self.pos, expected_len)?;
-        let base = self
-            .by_offset
-            .get(&base_offset)
-            .ok_or_else(|| GitError::Protocol {
-                message: format!("OFS_DELTA base offset {base_offset} not found"),
-            })?;
-        let payload = apply_git_delta(&base.payload, &delta)?;
-        Ok(DecodedObject {
-            category: base.category,
-            payload,
-        })
+        let base_oid =
+            self.by_offset
+                .get(&base_offset)
+                .copied()
+                .ok_or_else(|| GitError::Protocol {
+                    message: format!("OFS_DELTA base offset {base_offset} not found"),
+                })?;
+        let (category, base_bytes) = self.load_base_object(base_oid)?;
+        let payload = apply_git_delta(&base_bytes, &delta)?;
+        Ok(DecodedObject { category, payload })
     }
 
     fn decode_ref_delta(&mut self, expected_len: usize) -> Result<DecodedObject, GitError> {
@@ -146,23 +144,18 @@ impl PackDecoder<'_> {
             message: format!("invalid REF_DELTA base OID: {err}"),
         })?;
         let delta = inflate_entry(self.pack, self.content_end, &mut self.pos, expected_len)?;
-        let (category, base_bytes) = self.load_ref_delta_base(base_oid)?;
+        let (category, base_bytes) = self.load_base_object(base_oid)?;
         let payload = apply_git_delta(&base_bytes, &delta)?;
         Ok(DecodedObject { category, payload })
     }
 
-    fn load_ref_delta_base(&self, base_oid: ObjectId) -> Result<(ObjKind, Vec<u8>), GitError> {
-        if let Some(offset) = self.by_oid.get(&base_oid)
-            && let Some(decoded) = self.by_offset.get(offset)
-        {
-            return Ok((decoded.category, decoded.payload.clone()));
-        }
+    fn load_base_object(&self, base_oid: ObjectId) -> Result<(ObjKind, Vec<u8>), GitError> {
         let obj = self
             .repo
             .find_object(base_oid)
             .map_err(|err| GitError::Object {
                 oid: base_oid.to_string(),
-                reason: format!("missing REF_DELTA base object: {err}"),
+                reason: format!("missing delta base object: {err}"),
             })?;
         Ok((obj.kind, obj.data.clone()))
     }
@@ -260,47 +253,30 @@ fn inflate_entry(
     pos: &mut usize,
     expected_len: usize,
 ) -> Result<Vec<u8>, GitError> {
+    if expected_len > MAX_PACK_OBJECT_BYTES {
+        return Err(GitError::Protocol {
+            message: format!("PACK object too large: {expected_len} bytes"),
+        });
+    }
     let input = pack
         .get(*pos..content_end)
         .ok_or_else(|| GitError::Protocol {
             message: "pack inflate position out of bounds".to_owned(),
         })?;
     let mut decompressor = Decompress::new(true);
-    let mut out = vec![0_u8; expected_len];
+    let mut out = vec![0_u8; expected_len.clamp(64, INITIAL_INFLATE_CAP)];
     let mut total_out = 0_usize;
 
     loop {
-        let in_pos =
-            usize::try_from(decompressor.total_in()).map_err(|err| GitError::Protocol {
-                message: format!("inflate input offset overflow: {err}"),
-            })?;
-        let remaining_in = input.get(in_pos..).unwrap_or(&[]);
-        if total_out == out.len() && expected_len > 0 {
-            out.resize(out.len().saturating_add(4096), 0);
-        } else if out.is_empty() {
-            out.resize(64, 0);
-        }
-        let target_slice = out.get_mut(total_out..).ok_or_else(|| GitError::Protocol {
-            message: "inflate output slice out of bounds".to_owned(),
-        })?;
-        let status = decompressor
-            .decompress(remaining_in, target_slice, FlushDecompress::None)
-            .map_err(|err| GitError::Protocol {
-                message: format!("zlib inflate failed: {err}"),
-            })?;
-        total_out =
-            usize::try_from(decompressor.total_out()).map_err(|err| GitError::Protocol {
-                message: format!("inflate output length overflow: {err}"),
-            })?;
-        match status {
-            InflateStatus::StreamEnd => break,
-            InflateStatus::Ok | InflateStatus::BufError => {
-                if remaining_in.is_empty() {
-                    return Err(GitError::Protocol {
-                        message: "truncated zlib stream in PACK".to_owned(),
-                    });
-                }
-            }
+        let done = inflate_step(
+            &mut decompressor,
+            input,
+            &mut out,
+            &mut total_out,
+            expected_len,
+        )?;
+        if done {
+            break;
         }
     }
 
@@ -309,15 +285,58 @@ fn inflate_entry(
     })?;
     *pos += consumed;
     out.truncate(total_out);
-    if out.len() != expected_len {
-        return Err(GitError::Protocol {
-            message: format!(
-                "PACK object length mismatch: expected {expected_len}, got {}",
-                out.len()
-            ),
-        });
+    (out.len() == expected_len)
+        .then_some(out)
+        .ok_or_else(|| GitError::Protocol {
+            message: format!("PACK object length mismatch: expected {expected_len}"),
+        })
+}
+
+fn inflate_step(
+    decompressor: &mut Decompress,
+    input: &[u8],
+    out: &mut Vec<u8>,
+    total_out: &mut usize,
+    expected_len: usize,
+) -> Result<bool, GitError> {
+    let in_pos = usize::try_from(decompressor.total_in()).map_err(|err| GitError::Protocol {
+        message: format!("inflate input offset overflow: {err}"),
+    })?;
+    let remaining_in = input.get(in_pos..).unwrap_or(&[]);
+    if *total_out == out.len() {
+        let next_cap = out
+            .len()
+            .saturating_add(INITIAL_INFLATE_CAP)
+            .min(expected_len.saturating_add(64));
+        if next_cap <= out.len() {
+            return Err(GitError::Protocol {
+                message: format!("inflated object exceeds declared length {expected_len}"),
+            });
+        }
+        out.resize(next_cap, 0);
     }
-    Ok(out)
+    let target_slice = out
+        .get_mut(*total_out..)
+        .ok_or_else(|| GitError::Protocol {
+            message: "inflate output slice out of bounds".to_owned(),
+        })?;
+    let status = decompressor
+        .decompress(remaining_in, target_slice, FlushDecompress::None)
+        .map_err(|err| GitError::Protocol {
+            message: format!("zlib inflate failed: {err}"),
+        })?;
+    *total_out = usize::try_from(decompressor.total_out()).map_err(|err| GitError::Protocol {
+        message: format!("inflate output length overflow: {err}"),
+    })?;
+    match status {
+        InflateStatus::StreamEnd => Ok(true),
+        InflateStatus::Ok | InflateStatus::BufError if remaining_in.is_empty() => {
+            Err(GitError::Protocol {
+                message: "truncated zlib stream in PACK".to_owned(),
+            })
+        }
+        InflateStatus::Ok | InflateStatus::BufError => Ok(false),
+    }
 }
 
 fn apply_git_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, GitError> {
@@ -332,38 +351,75 @@ fn apply_git_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, GitError> {
         });
     }
     let result_len = read_delta_varint(delta, &mut pos)?;
-    let mut out = Vec::with_capacity(result_len);
+    if result_len > MAX_PACK_OBJECT_BYTES {
+        return Err(GitError::Protocol {
+            message: format!("delta result too large: {result_len} bytes"),
+        });
+    }
+    let mut out = Vec::with_capacity(result_len.min(INITIAL_INFLATE_CAP));
 
     while pos < delta.len() {
         let cmd = next_byte(delta, delta.len(), &mut pos)?;
-        if (cmd & 0x80) != 0 {
-            let (copy_offset, copy_size) = read_delta_copy_params(delta, &mut pos, cmd)?;
-            let slice = base
-                .get(copy_offset..copy_offset + copy_size)
-                .ok_or_else(|| GitError::Protocol {
-                    message: "delta copy range out of base bounds".to_owned(),
-                })?;
-            out.extend_from_slice(slice);
-        } else if cmd > 0 {
-            let len = usize::from(cmd);
-            let literal = delta
-                .get(pos..pos + len)
-                .ok_or_else(|| GitError::Protocol {
-                    message: "delta literal range out of bounds".to_owned(),
-                })?;
-            out.extend_from_slice(literal);
-            pos += len;
-        } else {
-            return Err(GitError::Protocol {
-                message: "invalid 0x00 delta opcode".to_owned(),
-            });
-        }
+        apply_delta_opcode(base, delta, &mut pos, cmd, &mut out, result_len)?;
     }
     (out.len() == result_len)
         .then_some(out)
         .ok_or_else(|| GitError::Protocol {
             message: format!("delta result size mismatch: expected {result_len}"),
         })
+}
+
+fn apply_delta_opcode(
+    base: &[u8],
+    delta: &[u8],
+    pos: &mut usize,
+    cmd: u8,
+    out: &mut Vec<u8>,
+    result_len: usize,
+) -> Result<(), GitError> {
+    if (cmd & 0x80) != 0 {
+        let (copy_offset, copy_size) = read_delta_copy_params(delta, pos, cmd)?;
+        let copy_end = copy_offset
+            .checked_add(copy_size)
+            .ok_or_else(|| GitError::Protocol {
+                message: "delta copy range overflow".to_owned(),
+            })?;
+        let slice = base
+            .get(copy_offset..copy_end)
+            .ok_or_else(|| GitError::Protocol {
+                message: "delta copy range out of base bounds".to_owned(),
+            })?;
+        append_bounded(out, slice, result_len)
+    } else if cmd > 0 {
+        let len = usize::from(cmd);
+        let literal_end = pos.checked_add(len).ok_or_else(|| GitError::Protocol {
+            message: "delta literal range overflow".to_owned(),
+        })?;
+        let literal = delta
+            .get(*pos..literal_end)
+            .ok_or_else(|| GitError::Protocol {
+                message: "delta literal range out of bounds".to_owned(),
+            })?;
+        *pos = literal_end;
+        append_bounded(out, literal, result_len)
+    } else {
+        Err(GitError::Protocol {
+            message: "invalid 0x00 delta opcode".to_owned(),
+        })
+    }
+}
+
+fn append_bounded(out: &mut Vec<u8>, chunk: &[u8], max_len: usize) -> Result<(), GitError> {
+    let next_len = out
+        .len()
+        .checked_add(chunk.len())
+        .filter(|&len| len <= max_len)
+        .ok_or_else(|| GitError::Protocol {
+            message: format!("delta output exceeded declared size {max_len}"),
+        })?;
+    let _ = next_len;
+    out.extend_from_slice(chunk);
+    Ok(())
 }
 
 fn read_delta_varint(buf: &[u8], pos: &mut usize) -> Result<usize, GitError> {
@@ -411,14 +467,12 @@ fn read_delta_copy_params(
 }
 
 fn next_byte(buf: &[u8], end: usize, pos: &mut usize) -> Result<u8, GitError> {
-    if *pos >= end {
-        return Err(GitError::Protocol {
+    let byte = (*pos < end)
+        .then(|| buf.get(*pos).copied())
+        .flatten()
+        .ok_or_else(|| GitError::Protocol {
             message: "unexpected end of PACK buffer".to_owned(),
-        });
-    }
-    let byte = buf.get(*pos).copied().ok_or_else(|| GitError::Protocol {
-        message: "unexpected end of PACK buffer".to_owned(),
-    })?;
+        })?;
     *pos += 1;
     Ok(byte)
 }

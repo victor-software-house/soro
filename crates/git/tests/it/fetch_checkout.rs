@@ -18,6 +18,7 @@ use crate::common::{make_executable, make_symlink, run_git};
 #[rstest]
 #[case::https("https://github.com/acme/demo.git", "github.com", RemoteTransport::SmartHttp("https://github.com/acme/demo.git".to_owned()))]
 #[case::http_loopback("http://127.0.0.1:8080/acme/demo.git", "127.0.0.1", RemoteTransport::SmartHttp("http://127.0.0.1:8080/acme/demo.git".to_owned()))]
+#[case::ipv6_loopback("http://[::1]:8080/acme/demo.git", "[::1]", RemoteTransport::SmartHttp("http://[::1]:8080/acme/demo.git".to_owned()))]
 #[case::scp_ssh("git@github.com:acme/demo.git", "github.com", RemoteTransport::Ssh("git@github.com:acme/demo.git".to_owned()))]
 #[case::scp_custom("git@git.example.test:team/service.git", "git.example.test", RemoteTransport::Ssh("git@git.example.test:team/service.git".to_owned()))]
 #[case::ssh_url("ssh://git@git.example.test:2222/team/service.git", "git.example.test", RemoteTransport::Ssh("ssh://git@git.example.test:2222/team/service.git".to_owned()))]
@@ -238,6 +239,21 @@ fn checkout_rejects_non_fast_forward_branch_and_bare_repo() {
     let bare_err = checkout_worktree_ref(&bare_dir, "origin", CheckoutTarget::DefaultBranch)
         .expect_err("bare repo cannot checkout worktree");
     assert_eq!(bare_err.code(), "soro.git.protocol", "bare checkout error");
+
+    // Dirty working tree must be rejected before modifying any file.
+    write_test_file(&clone_dir.join("a.txt"), "uncommitted local edit\n");
+    let dirty_err = checkout_worktree_ref(&clone_dir, "origin", CheckoutTarget::Detached("HEAD"))
+        .expect_err("dirty checkout must fail without overwriting edits");
+    assert_eq!(
+        dirty_err.code(),
+        "soro.git.dirty_worktree",
+        "dirty checkout error code"
+    );
+    assert_eq!(
+        fs::read_to_string(clone_dir.join("a.txt")).expect("reads preserved local edit"),
+        "uncommitted local edit\n",
+        "dirty edit left intact"
+    );
 }
 
 #[cfg(feature = "push")]

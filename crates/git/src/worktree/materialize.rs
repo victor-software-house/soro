@@ -1,5 +1,5 @@
-//! Tree file writing, stale cleanup, and `.git/index` updates for
-//! [`super::checkout_worktree_ref`].
+//! Tree file writing, stale cleanup, path validation, and `.git/index`
+//! updates for [`super::checkout_worktree_ref`].
 
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -11,10 +11,11 @@ use std::{
 
 use ctl_git::gix::{
     self, ObjectId,
-    index::{State as IndexState, write::Options as IndexWriteOptions},
+    index::{File as IndexFile, State as IndexState, write::Options as IndexWriteOptions},
     objs::tree::EntryKind,
-    validate::path::component::Options as ComponentOptions,
+    validate::path::component::{Options as ComponentOptions, name as validate_component},
 };
+use soro_core::GlobMatcher;
 
 use crate::error::GitError;
 
@@ -22,6 +23,43 @@ use crate::error::GitError;
 enum BlobMode {
     Regular,
     Executable,
+}
+
+pub(super) fn build_validated_index(
+    repo: &gix::Repository,
+    tree_oid: ObjectId,
+) -> Result<IndexState, GitError> {
+    IndexState::from_tree(&tree_oid, &repo.objects, ComponentOptions::default()).map_err(|err| {
+        GitError::Object {
+            oid: tree_oid.to_string(),
+            reason: format!("build index from tree: {err}"),
+        }
+    })
+}
+
+pub(super) fn write_validated_index(
+    repo: &gix::Repository,
+    tree_oid: ObjectId,
+    state: IndexState,
+) -> Result<(), GitError> {
+    let index_path = repo.index_path();
+    let index_file = IndexFile::from_state(state, index_path.clone());
+    let mut encoded = Vec::new();
+    let _ = index_file
+        .write_to(&mut encoded, IndexWriteOptions::default())
+        .map_err(|err| GitError::Object {
+            oid: tree_oid.to_string(),
+            reason: format!("encode index: {err}"),
+        })?;
+    let tmp_path = index_path.with_extension("lock.tmp");
+    fs::write(&tmp_path, &encoded).map_err(|source| GitError::Io {
+        path: tmp_path.clone(),
+        source,
+    })?;
+    fs::rename(&tmp_path, &index_path).map_err(|source| GitError::Io {
+        path: index_path,
+        source,
+    })
 }
 
 pub(super) fn collect_head_tree_paths(
@@ -52,6 +90,15 @@ pub(super) fn collect_head_tree_paths(
     Ok(paths)
 }
 
+pub(super) fn collect_validated_tree_paths(
+    repo: &gix::Repository,
+    tree_oid: ObjectId,
+) -> Result<BTreeSet<PathBuf>, GitError> {
+    let mut paths = BTreeSet::new();
+    collect_tree_paths_rec(repo, tree_oid, Path::new(""), &mut paths)?;
+    Ok(paths)
+}
+
 fn collect_tree_paths_rec(
     repo: &gix::Repository,
     tree_oid: ObjectId,
@@ -67,7 +114,7 @@ fn collect_tree_paths_rec(
             oid: tree_oid.to_string(),
             reason: err.to_string(),
         })?;
-        let name = String::from_utf8_lossy(entry.filename()).into_owned();
+        let name = validate_tree_entry_name(entry.filename())?;
         let rel = rel_dir.join(name);
         match entry.mode().kind() {
             EntryKind::Tree => collect_tree_paths_rec(repo, entry.oid().to_owned(), &rel, out)?,
@@ -77,6 +124,81 @@ fn collect_tree_paths_rec(
         }
     }
     Ok(())
+}
+
+pub(super) fn ensure_no_unsupported_checkout_filters(
+    repo: &gix::Repository,
+    tree_oid: ObjectId,
+    paths: &BTreeSet<PathBuf>,
+) -> Result<(), GitError> {
+    let mut patterns = Vec::new();
+    if let Ok(info_attr) = fs::read_to_string(repo.git_dir().join("info/attributes")) {
+        collect_filter_patterns(&info_attr, &mut patterns);
+    }
+    if let Ok(tree) = repo.find_tree(tree_oid)
+        && let Ok(Some(entry)) = tree.lookup_entry_by_path(".gitattributes")
+        && let Ok(obj) = repo.find_object(entry.oid())
+    {
+        let text = String::from_utf8_lossy(&obj.data);
+        collect_filter_patterns(&text, &mut patterns);
+    }
+    if patterns.is_empty() {
+        return Ok(());
+    }
+    let Ok(matcher) = GlobMatcher::compile(patterns.iter().map(String::as_str), None) else {
+        return Ok(());
+    };
+    for rel in paths {
+        let rel_str = rel.to_string_lossy();
+        if matcher.is_match(&rel_str) {
+            return Err(GitError::Protocol {
+                message: format!(
+                    "unsupported .gitattributes external filter applies to `{rel_str}`"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn collect_filter_patterns(text: &str, patterns: &mut Vec<String>) {
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(pattern) = parts.next() else {
+            continue;
+        };
+        let has_external_filter = parts.any(|attr| {
+            attr.strip_prefix("filter=")
+                .is_some_and(|name| !name.is_empty())
+        });
+        if has_external_filter {
+            patterns.push(pattern.to_owned());
+        }
+    }
+}
+
+fn validate_tree_entry_name(raw: &[u8]) -> Result<String, GitError> {
+    let _ = validate_component(raw.into(), ComponentOptions::default()).map_err(|err| {
+        GitError::Protocol {
+            message: format!("unsafe tree entry name: {err}"),
+        }
+    })?;
+    let name = String::from_utf8_lossy(raw).into_owned();
+    let unsafe_name = name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.eq_ignore_ascii_case(".git")
+        || name.contains(['/', '\\', '\0']);
+    if unsafe_name {
+        return Err(GitError::Protocol {
+            message: format!("unsafe tree entry name `{name}`"),
+        });
+    }
+    Ok(name)
 }
 
 pub(super) fn materialize_tree(
@@ -95,12 +217,12 @@ pub(super) fn materialize_tree(
             oid: tree_oid.to_string(),
             reason: err.to_string(),
         })?;
-        let name = String::from_utf8_lossy(entry.filename()).into_owned();
+        let name = validate_tree_entry_name(entry.filename())?;
         let rel = rel_dir.join(name);
         let abs = workdir.join(&rel);
         match entry.mode().kind() {
             EntryKind::Tree => {
-                fs::create_dir_all(&abs).map_err(|source| GitError::Io { path: abs, source })?;
+                ensure_real_directory(&abs)?;
                 materialize_tree(repo, entry.oid().to_owned(), workdir, &rel, written)?;
             }
             EntryKind::Blob => {
@@ -116,12 +238,49 @@ pub(super) fn materialize_tree(
                 written.insert(rel);
             }
             EntryKind::Commit => {
-                fs::create_dir_all(&abs).map_err(|source| GitError::Io { path: abs, source })?;
+                ensure_real_directory(&abs)?;
                 written.insert(rel);
             }
         }
     }
     Ok(())
+}
+
+fn ensure_real_directory(abs: &Path) -> Result<(), GitError> {
+    if let Ok(meta) = abs.symlink_metadata()
+        && !meta.file_type().is_dir()
+    {
+        fs::remove_file(abs).map_err(|source| GitError::Io {
+            path: abs.to_path_buf(),
+            source,
+        })?;
+    }
+    fs::create_dir_all(abs).map_err(|source| GitError::Io {
+        path: abs.to_path_buf(),
+        source,
+    })
+}
+
+fn prepare_file_slot(abs: &Path) -> Result<(), GitError> {
+    if let Some(parent) = abs.parent() {
+        ensure_real_directory(parent)?;
+    }
+    let Ok(meta) = abs.symlink_metadata() else {
+        return Ok(());
+    };
+    if meta.file_type().is_dir() {
+        fs::remove_dir_all(abs).map_err(|source| GitError::Io {
+            path: abs.to_path_buf(),
+            source,
+        })
+    } else if meta.file_type().is_symlink() {
+        fs::remove_file(abs).map_err(|source| GitError::Io {
+            path: abs.to_path_buf(),
+            source,
+        })
+    } else {
+        Ok(())
+    }
 }
 
 fn write_blob_file(
@@ -130,21 +289,7 @@ fn write_blob_file(
     abs: &Path,
     mode: BlobMode,
 ) -> Result<(), GitError> {
-    if let Some(parent) = abs.parent() {
-        fs::create_dir_all(parent).map_err(|source| GitError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    if abs
-        .symlink_metadata()
-        .is_ok_and(|meta| meta.file_type().is_symlink())
-    {
-        fs::remove_file(abs).map_err(|source| GitError::Io {
-            path: abs.to_path_buf(),
-            source,
-        })?;
-    }
+    prepare_file_slot(abs)?;
     let obj = repo.find_object(blob_oid).map_err(|err| GitError::Object {
         oid: blob_oid.to_string(),
         reason: err.to_string(),
@@ -178,12 +323,7 @@ fn write_symlink_file(
     blob_oid: ObjectId,
     abs: &Path,
 ) -> Result<(), GitError> {
-    if let Some(parent) = abs.parent() {
-        fs::create_dir_all(parent).map_err(|source| GitError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
+    prepare_file_slot(abs)?;
     if abs.symlink_metadata().is_ok() {
         let _ = fs::remove_file(abs);
     }
@@ -218,19 +358,25 @@ pub(super) fn remove_stale_paths(
 ) -> Result<(), GitError> {
     for stale in old_paths.difference(new_paths) {
         let abs = workdir.join(stale);
-        if abs.symlink_metadata().is_ok() {
-            if abs.is_dir() && !abs.is_symlink() {
-                let _ = fs::remove_dir(&abs);
-            } else {
-                fs::remove_file(&abs).map_err(|source| GitError::Io {
-                    path: abs.clone(),
-                    source,
-                })?;
-            }
-        }
+        remove_single_stale_entry(&abs)?;
         prune_empty_parents(abs.parent(), workdir);
     }
     Ok(())
+}
+
+fn remove_single_stale_entry(abs: &Path) -> Result<(), GitError> {
+    let Ok(meta) = abs.symlink_metadata() else {
+        return Ok(());
+    };
+    if meta.file_type().is_dir() {
+        let _ = fs::remove_dir(abs);
+        Ok(())
+    } else {
+        fs::remove_file(abs).map_err(|source| GitError::Io {
+            path: abs.to_path_buf(),
+            source,
+        })
+    }
 }
 
 fn prune_empty_parents(mut current: Option<&Path>, stop: &Path) {
@@ -243,29 +389,4 @@ fn prune_empty_parents(mut current: Option<&Path>, stop: &Path) {
         }
         current = dir.parent();
     }
-}
-
-pub(super) fn write_tree_index(repo: &gix::Repository, tree_oid: ObjectId) -> Result<(), GitError> {
-    let state = IndexState::from_tree(&tree_oid, &repo.objects, ComponentOptions::default())
-        .map_err(|err| GitError::Object {
-            oid: tree_oid.to_string(),
-            reason: format!("build index from tree: {err}"),
-        })?;
-    let mut encoded = Vec::new();
-    let _ = state
-        .write_to(&mut encoded, IndexWriteOptions::default())
-        .map_err(|err| GitError::Object {
-            oid: tree_oid.to_string(),
-            reason: format!("encode index: {err}"),
-        })?;
-    let index_path = repo.index_path();
-    let tmp_path = index_path.with_extension("lock.tmp");
-    fs::write(&tmp_path, &encoded).map_err(|source| GitError::Io {
-        path: tmp_path.clone(),
-        source,
-    })?;
-    fs::rename(&tmp_path, &index_path).map_err(|source| GitError::Io {
-        path: index_path,
-        source,
-    })
 }

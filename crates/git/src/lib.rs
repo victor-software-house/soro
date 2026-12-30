@@ -12,6 +12,7 @@ pub mod probe;
 #[cfg(feature = "push")]
 #[cfg_attr(docsrs, doc(cfg(feature = "push")))]
 pub mod push;
+mod repo_io;
 pub mod worktree;
 
 #[cfg(feature = "push")]
@@ -42,4 +43,5 @@ pub use crate::{
 pub use crate::{
     probe::{ProbeRequest, discover_upload_refs},
     push::{MirrorPushContext, RefActionResult, execute_ref_action},
+    repo_io::allowed_hosts_for_url,
 };

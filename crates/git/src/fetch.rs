@@ -27,6 +27,7 @@ use ctl_git::{AllowedHosts, HttpAuth};
 use crate::{
     error::GitError,
     probe::{RemoteRefSnapshot, discover_local_refs},
+    repo_io::{open_repo, parse_full_name, parse_oid},
 };
 
 const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -65,8 +66,9 @@ pub fn classify_remote(raw: &str) -> RemoteTransport {
 }
 
 /// Extracts the remote host for per-host concurrency limiting from scheme URLs
-/// (`https://host/path`, `ssh://user@host/path`) and shorthand SSH URLs
-/// (`git@host:owner/repo.git`). Returns `"local"` for local paths.
+/// (`https://host/path`, `ssh://user@host/path`, `http://[::1]:8080/path`) and
+/// shorthand SSH URLs (`git@host:owner/repo.git`). Returns `"local"` for local
+/// paths.
 #[must_use]
 pub fn remote_host(raw: &str) -> &str {
     let trimmed = raw.trim();
@@ -78,9 +80,7 @@ pub fn remote_host(raw: &str) -> &str {
         let host_port = authority
             .rsplit_once('@')
             .map_or(authority, |(_, host)| host);
-        let host = host_port
-            .split_once(':')
-            .map_or(host_port, |(host, _)| host);
+        let host = extract_host_without_port(host_port);
         return if host.is_empty() { "local" } else { host };
     }
     if is_scp_remote(trimmed)
@@ -92,6 +92,19 @@ pub fn remote_host(raw: &str) -> &str {
         }
     }
     "local"
+}
+
+fn extract_host_without_port(host_port: &str) -> &str {
+    if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .and_then(|end| host_port.get(..=end))
+            .unwrap_or(host_port)
+    } else {
+        host_port
+            .split_once(':')
+            .map_or(host_port, |(host, _)| host)
+    }
 }
 
 fn is_scp_remote(raw: &str) -> bool {
@@ -204,22 +217,34 @@ fn copy_missing_objects(
 ) -> Result<usize, GitError> {
     let mut visited = BTreeSet::new();
     let mut stack: Vec<ObjectId> = tips.iter().copied().collect();
-    let mut written = 0_usize;
+    let mut pending_write: Vec<ObjectId> = Vec::new();
 
     while let Some(oid) = stack.pop() {
-        if !visited.insert(oid) || dst.objects.exists(&oid) {
+        if !visited.insert(oid) || is_object_closure_present(dst, oid) {
             continue;
         }
         let obj = src.find_object(oid).map_err(|err| GitError::Object {
             oid: oid.to_string(),
             reason: err.to_string(),
         })?;
-        let kind = obj.kind;
-        let data = obj.data.clone();
-        queue_object_children(src, oid, kind, &mut stack)?;
+        queue_object_children(src, oid, obj.kind, &mut stack)?;
+        pending_write.push(oid);
+    }
+
+    // Write in reverse discovery order (blobs/trees/parents before tip commits)
+    // so an interrupted transfer never leaves a reachable tip missing children.
+    let mut written = 0_usize;
+    for oid in pending_write.into_iter().rev() {
+        if dst.objects.exists(&oid) {
+            continue;
+        }
+        let obj = src.find_object(oid).map_err(|err| GitError::Object {
+            oid: oid.to_string(),
+            reason: err.to_string(),
+        })?;
         let _ = dst
             .objects
-            .write_buf(kind, &data)
+            .write_buf(obj.kind, &obj.data)
             .map_err(|err| GitError::Object {
                 oid: oid.to_string(),
                 reason: format!("write fetched object: {err}"),
@@ -229,64 +254,120 @@ fn copy_missing_objects(
     Ok(written)
 }
 
+pub(super) fn is_object_closure_present(repo: &gix::Repository, oid: ObjectId) -> bool {
+    if !repo.objects.exists(&oid) {
+        return false;
+    }
+    let Ok(obj) = repo.find_object(oid) else {
+        return false;
+    };
+    match obj.kind {
+        ObjKind::Blob => true,
+        ObjKind::Tag => repo
+            .find_tag(oid)
+            .ok()
+            .and_then(|tag| tag.target_id().ok())
+            .is_some_and(|target| repo.objects.exists(&target.detach())),
+        ObjKind::Commit => repo
+            .find_commit(oid)
+            .ok()
+            .and_then(|commit| commit.tree_id().ok())
+            .is_some_and(|tree| repo.objects.exists(&tree.detach())),
+        ObjKind::Tree => repo
+            .find_tree(oid)
+            .ok()
+            .is_some_and(|tree| tree_entries_present(repo, &tree)),
+    }
+}
+
+fn tree_entries_present(repo: &gix::Repository, tree: &gix::Tree<'_>) -> bool {
+    for entry_res in tree.iter() {
+        let Ok(entry) = entry_res else {
+            return false;
+        };
+        if entry.mode().kind() != EntryKind::Commit && !repo.objects.exists(entry.oid()) {
+            return false;
+        }
+    }
+    true
+}
+
 fn queue_object_children(
     src: &gix::Repository,
     oid: ObjectId,
-    kind: ObjKind,
+    category: ObjKind,
     stack: &mut Vec<ObjectId>,
 ) -> Result<(), GitError> {
-    match kind {
+    match category {
         ObjKind::Blob => Ok(()),
-        ObjKind::Tag => {
-            let tag = src.find_tag(oid).map_err(|err| GitError::Object {
-                oid: oid.to_string(),
-                reason: err.to_string(),
-            })?;
-            let target = tag
-                .target_id()
-                .map_err(|err| GitError::Object {
-                    oid: oid.to_string(),
-                    reason: err.to_string(),
-                })?
-                .detach();
-            stack.push(target);
-            Ok(())
-        }
-        ObjKind::Commit => {
-            let commit = src.find_commit(oid).map_err(|err| GitError::Object {
-                oid: oid.to_string(),
-                reason: err.to_string(),
-            })?;
-            let tree_oid = commit
-                .tree_id()
-                .map_err(|err| GitError::Object {
-                    oid: oid.to_string(),
-                    reason: err.to_string(),
-                })?
-                .detach();
-            stack.push(tree_oid);
-            for parent in commit.parent_ids() {
-                stack.push(parent.detach());
-            }
-            Ok(())
-        }
-        ObjKind::Tree => {
-            let tree = src.find_tree(oid).map_err(|err| GitError::Object {
-                oid: oid.to_string(),
-                reason: err.to_string(),
-            })?;
-            for entry_res in tree.iter() {
-                let entry = entry_res.map_err(|err| GitError::Object {
-                    oid: oid.to_string(),
-                    reason: err.to_string(),
-                })?;
-                if entry.mode().kind() != EntryKind::Commit {
-                    stack.push(entry.oid().to_owned());
-                }
-            }
-            Ok(())
+        ObjKind::Tag => queue_tag_target(src, oid, stack),
+        ObjKind::Commit => queue_commit_children(src, oid, stack),
+        ObjKind::Tree => queue_tree_children(src, oid, stack),
+    }
+}
+
+fn queue_tag_target(
+    src: &gix::Repository,
+    oid: ObjectId,
+    stack: &mut Vec<ObjectId>,
+) -> Result<(), GitError> {
+    let tag = src.find_tag(oid).map_err(|err| GitError::Object {
+        oid: oid.to_string(),
+        reason: err.to_string(),
+    })?;
+    let target = tag
+        .target_id()
+        .map_err(|err| GitError::Object {
+            oid: oid.to_string(),
+            reason: err.to_string(),
+        })?
+        .detach();
+    stack.push(target);
+    Ok(())
+}
+
+fn queue_commit_children(
+    src: &gix::Repository,
+    oid: ObjectId,
+    stack: &mut Vec<ObjectId>,
+) -> Result<(), GitError> {
+    let commit = src.find_commit(oid).map_err(|err| GitError::Object {
+        oid: oid.to_string(),
+        reason: err.to_string(),
+    })?;
+    let tree_oid = commit
+        .tree_id()
+        .map_err(|err| GitError::Object {
+            oid: oid.to_string(),
+            reason: err.to_string(),
+        })?
+        .detach();
+    stack.push(tree_oid);
+    for parent in commit.parent_ids() {
+        stack.push(parent.detach());
+    }
+    Ok(())
+}
+
+fn queue_tree_children(
+    src: &gix::Repository,
+    oid: ObjectId,
+    stack: &mut Vec<ObjectId>,
+) -> Result<(), GitError> {
+    let tree = src.find_tree(oid).map_err(|err| GitError::Object {
+        oid: oid.to_string(),
+        reason: err.to_string(),
+    })?;
+    for entry_res in tree.iter() {
+        let entry = entry_res.map_err(|err| GitError::Object {
+            oid: oid.to_string(),
+            reason: err.to_string(),
+        })?;
+        if entry.mode().kind() != EntryKind::Commit {
+            stack.push(entry.oid().to_owned());
         }
     }
+    Ok(())
 }
 
 pub(super) fn apply_fetched_refs(
@@ -296,17 +377,50 @@ pub(super) fn apply_fetched_refs(
 ) -> Result<(), GitError> {
     let prefix = format!("refs/remotes/{remote_name}/");
     let head_ref_name = format!("{prefix}HEAD");
-    let mut edits = Vec::new();
 
+    // Delete stale tracking refs first in their own transaction so replacing a
+    // loose branch `foo` with `foo/bar` never hits a file/directory ref clash.
+    let stale = collect_stale_remote_branches(dst, &prefix, &head_ref_name, &snapshot.branches)?;
+    if !stale.is_empty() {
+        let delete_edits: Vec<RefEdit> = stale
+            .into_iter()
+            .map(|stale_ref| {
+                Ok(RefEdit {
+                    change: Change::Delete {
+                        expected: PreviousValue::Any,
+                        log: RefLog::AndReference,
+                    },
+                    name: parse_full_name(&stale_ref)?,
+                    deref: false,
+                })
+            })
+            .collect::<Result<_, GitError>>()?;
+        let _ = dst
+            .edit_references(delete_edits)
+            .map_err(|err| GitError::Object {
+                oid: prefix.clone(),
+                reason: format!("prune stale refs: {err}"),
+            })?;
+    }
+
+    let mut edits = Vec::new();
     for (branch, hex) in &snapshot.branches {
         let oid = parse_oid(hex)?;
         let full = parse_full_name(&format!("{prefix}{branch}"))?;
         edits.push(update_oid_edit(full, oid));
     }
     for (tag, hex) in &snapshot.tags {
-        let oid = parse_oid(hex)?;
-        let full = parse_full_name(&format!("refs/tags/{tag}"))?;
-        edits.push(update_oid_edit(full, oid));
+        let name = format!("refs/tags/{tag}");
+        let existing = dst
+            .try_find_reference(&name)
+            .map_err(|err| GitError::Object {
+                oid: name.clone(),
+                reason: err.to_string(),
+            })?;
+        if existing.is_none() {
+            let oid = parse_oid(hex)?;
+            edits.push(update_oid_edit(parse_full_name(&name)?, oid));
+        }
     }
     if let Some(default_branch) = snapshot.default_branch.as_deref()
         && snapshot.branches.contains_key(default_branch)
@@ -324,18 +438,6 @@ pub(super) fn apply_fetched_refs(
                 new: Target::Symbolic(target_name),
             },
             name: head_name,
-            deref: false,
-        });
-    }
-
-    let stale = collect_stale_remote_branches(dst, &prefix, &head_ref_name, &snapshot.branches)?;
-    for stale_ref in stale {
-        edits.push(RefEdit {
-            change: Change::Delete {
-                expected: PreviousValue::Any,
-                log: RefLog::AndReference,
-            },
-            name: parse_full_name(&stale_ref)?,
             deref: false,
         });
     }
@@ -392,30 +494,4 @@ fn update_oid_edit(name: FullName, oid: ObjectId) -> RefEdit {
         name,
         deref: false,
     }
-}
-
-fn parse_full_name(name: &str) -> Result<FullName, GitError> {
-    FullName::try_from(name.to_owned()).map_err(|err| GitError::Protocol {
-        message: format!("invalid git ref `{name}`: {err}"),
-    })
-}
-
-pub(super) fn open_repo(path: &Path) -> Result<gix::Repository, GitError> {
-    let mut repo = gix::open(path).map_err(|err| GitError::Object {
-        oid: String::from("HEAD"),
-        reason: format!("open repo {}: {err}", path.display()),
-    })?;
-    if repo.committer().is_none() {
-        let mut cfg = repo.config_snapshot_mut();
-        let _ = cfg.set_raw_value(&"user.name", "soro");
-        let _ = cfg.set_raw_value(&"user.email", "soro@local");
-    }
-    Ok(repo)
-}
-
-pub(super) fn parse_oid(hex: &str) -> Result<ObjectId, GitError> {
-    ObjectId::from_hex(hex.as_bytes()).map_err(|err| GitError::Object {
-        oid: hex.to_owned(),
-        reason: err.to_string(),
-    })
 }
