@@ -2,7 +2,7 @@
 
 use std::{fs, path::Path};
 #[cfg(all(feature = "git", feature = "tasks"))]
-use std::{path::PathBuf, process::Command};
+use std::{net::TcpListener, path::PathBuf, process::Command};
 
 #[cfg(all(feature = "git", feature = "tasks"))]
 use soro_sdk::git::head_commit_hex;
@@ -271,4 +271,32 @@ pub(crate) fn stage_sync_and_probe_fixture() -> SyncProbeFixture {
         rev_a,
         rev_b_dev,
     }
+}
+
+#[cfg(all(feature = "git", feature = "tasks"))]
+#[expect(clippy::expect_used, reason = "integration test helper")]
+pub(crate) fn stage_unreachable_ssh_catalog() -> (TempDir, PathBuf, String) {
+    let dir = temp_workspace();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).expect("creates ws");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("binds port");
+    let port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    let upstream = format!("ssh://git@127.0.0.1:{port}/acme/repo.git");
+    let manifest = [
+        "schema: 1".to_owned(),
+        "catalog:".to_owned(),
+        "  dir: repos".to_owned(),
+        "  checkout: bare".to_owned(),
+        "  timeouts:".to_owned(),
+        "    transfer: 5".to_owned(),
+        "    probe: 5".to_owned(),
+        "repos:".to_owned(),
+        "  ssh_repo:".to_owned(),
+        format!("    upstream: {upstream}"),
+    ]
+    .join("\n");
+    let catalog_path = ws.join("catalog.yaml");
+    fs::write(&catalog_path, manifest).expect("writes ssh catalog");
+    (dir, catalog_path, upstream)
 }

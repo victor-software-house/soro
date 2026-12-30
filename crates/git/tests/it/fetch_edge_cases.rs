@@ -1,7 +1,11 @@
-//! Edge-case tests for pure-Rust `fetch_remote`, packfile decoding errors,
-//! `.gitattributes` filter guards, and `checkout_worktree_ref` transitions.
+//! Edge-case tests for fetch and checkout.
 
-use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
+use std::{
+    fs::{self, Permissions},
+    path::Path,
+};
 
 use rstest::rstest;
 use soro_core::CheckoutMode;
@@ -85,6 +89,32 @@ fn checkout_rejects_gitattributes_external_filter_and_bare_repo_and_unknown_ref(
 }
 
 #[cfg(unix)]
+#[expect(clippy::expect_used, reason = "integration test helper")]
+fn commit_v2_transitions(upstream: &Path, v1_head: &str) {
+    run_git(
+        upstream,
+        &["rm", "morph", "link_slot", "deep/sub/stale.txt"],
+    );
+    write_test_file(&upstream.join("morph/nested.txt"), "now a dir\n");
+    write_test_file(&upstream.join("link_slot"), "now a file\n");
+    write_test_file(&upstream.join("bin/run.sh"), "#!/bin/sh\n");
+    fs::set_permissions(upstream.join("bin/run.sh"), Permissions::from_mode(0o755))
+        .expect("chmod +x");
+    run_git(upstream, &["add", "."]);
+    run_git(
+        upstream,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{v1_head},submod"),
+        ],
+    );
+    run_git(upstream, &["commit", "-m", "v2 transitions"]);
+    run_git(upstream, &["tag", "-f", "v1.0.0"]);
+}
+
+#[cfg(unix)]
 #[rstest]
 fn checkout_handles_type_transitions_annotated_tags_and_preserves_populated_dirs() {
     let dir = temp_workspace();
@@ -119,8 +149,6 @@ fn checkout_handles_type_transitions_annotated_tags_and_preserves_populated_dirs
     )
     .expect("first fetch succeeds");
     assert!(first.objects_written > 0);
-
-    // Second fetch with unchanged upstream skips copying objects.
     let second = fetch_remote(
         &FetchRequest::builder()
             .repo_dir(&clone_dir)
@@ -130,25 +158,12 @@ fn checkout_handles_type_transitions_annotated_tags_and_preserves_populated_dirs
     .expect("second fetch succeeds");
     assert_eq!(second.objects_written, 0, "idempotent fetch writes 0");
 
-    // Checkout annotated tag detached.
     let tag_co = checkout_worktree_ref(&clone_dir, "origin", CheckoutTarget::Detached("v1.0.0"))
         .expect("peels annotated tag");
     assert_eq!(tag_co.head_oid, v1_head);
     assert!(tag_co.branch.is_none());
 
-    // Now transition: file -> directory, symlink -> regular file, remove
-    // deep/sub/stale.txt.
-    run_git(
-        &upstream,
-        &["rm", "morph", "link_slot", "deep/sub/stale.txt"],
-    );
-    write_test_file(&upstream.join("morph/nested.txt"), "now a dir\n");
-    write_test_file(&upstream.join("link_slot"), "now a file\n");
-    run_git(&upstream, &["add", "."]);
-    run_git(&upstream, &["commit", "-m", "v2 transitions"]);
-    // Move tag upstream; fetch must not overwrite existing local tag.
-    run_git(&upstream, &["tag", "-f", "v1.0.0"]);
-
+    commit_v2_transitions(&upstream, &v1_head);
     let _ = fetch_remote(
         &FetchRequest::builder()
             .repo_dir(&clone_dir)
@@ -167,11 +182,15 @@ fn checkout_handles_type_transitions_annotated_tags_and_preserves_populated_dirs
         fs::read_to_string(clone_dir.join("link_slot")).expect("reads replaced symlink"),
         "now a file\n"
     );
+    let exec_mode = fs::metadata(clone_dir.join("bin/run.sh"))
+        .expect("exec meta")
+        .permissions()
+        .mode();
+    assert_ne!(exec_mode & 0o111, 0, "executable bit preserved");
+    assert!(clone_dir.join("submod").is_dir(), "gitlink dir created");
     assert!(!clone_dir.join("deep").exists(), "empty parent dirs pruned");
     assert!(!is_worktree_dirty(&clone_dir).expect("dirty check"));
 
-    // Transition directory -> file while local dir still has an untracked file
-    // fails safely.
     run_git(&upstream, &["rm", "-r", "morph"]);
     write_test_file(&upstream.join("morph"), "back to file\n");
     run_git(&upstream, &["add", "morph"]);
@@ -183,6 +202,12 @@ fn checkout_handles_type_transitions_annotated_tags_and_preserves_populated_dirs
             .build(),
     )
     .expect("fetches v3");
+    write_test_file(&clone_dir.join("morph/untracked.txt"), "keep me\n");
+    let blocked = checkout_worktree_ref(&clone_dir, "origin", CheckoutTarget::Branch("main"))
+        .expect_err("untracked file in directory blocks file replacement");
+    assert!(matches!(blocked, GitError::Protocol { message: _ }));
+    fs::remove_file(clone_dir.join("morph/untracked.txt")).expect("removes untracked");
+
     let v3_co = checkout_worktree_ref(&clone_dir, "origin", CheckoutTarget::Branch("main"))
         .expect("empty dir after stale removal transitions cleanly to file");
     assert_eq!(v3_co.branch.as_deref(), Some("main"));
@@ -459,6 +484,42 @@ mod smart_http_edge_cases {
         push_pack_entry_header(&mut b, 7, 2);
         b.extend_from_slice(&[0xab_u8; 20]);
         b.extend_from_slice(&zlib_compress(&[0, 0]));
+        finalize_pack(b)
+    })]
+    #[case::bad_delta_opcode({
+        let mut b = b"PACK".to_vec();
+        b.extend_from_slice(&2_u32.to_be_bytes());
+        b.extend_from_slice(&2_u32.to_be_bytes());
+        let base_off = b.len();
+        push_pack_entry_header(&mut b, 3, 4);
+        b.extend_from_slice(&zlib_compress(b"base"));
+        let dist = b.len() - base_off;
+        let delta = [4_u8, 4, 0x00];
+        push_pack_entry_header(&mut b, 6, delta.len());
+        b.push(u8::try_from(dist).expect("small dist"));
+        b.extend_from_slice(&zlib_compress(&delta));
+        finalize_pack(b)
+    })]
+    #[case::delta_base_mismatch({
+        let mut b = b"PACK".to_vec();
+        b.extend_from_slice(&2_u32.to_be_bytes());
+        b.extend_from_slice(&2_u32.to_be_bytes());
+        let base_off = b.len();
+        push_pack_entry_header(&mut b, 3, 4);
+        b.extend_from_slice(&zlib_compress(b"base"));
+        let dist = b.len() - base_off;
+        let delta = [99_u8, 4, 0x04, b'x', b'y', b'z', b'w'];
+        push_pack_entry_header(&mut b, 6, delta.len());
+        b.push(u8::try_from(dist).expect("small dist"));
+        b.extend_from_slice(&zlib_compress(&delta));
+        finalize_pack(b)
+    })]
+    #[case::truncated_zlib({
+        let mut b = b"PACK".to_vec();
+        b.extend_from_slice(&2_u32.to_be_bytes());
+        b.extend_from_slice(&1_u32.to_be_bytes());
+        push_pack_entry_header(&mut b, 3, 10);
+        b.extend_from_slice(&[0x78, 0x9c, 0x01]);
         finalize_pack(b)
     })]
     #[tokio::test]

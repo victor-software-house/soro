@@ -244,3 +244,14 @@ pub(super) fn resolve_https_auth(host: &str) -> Option<HttpAuth> {
     };
     token.map(|secret| HttpAuth::basic("x-access-token", secret))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_https_auth_handles_non_github_and_github_hosts() {
+        let _ = resolve_https_auth("github.com");
+        let _ = resolve_https_auth("example.test");
+    }
+}

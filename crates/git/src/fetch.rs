@@ -216,7 +216,7 @@ fn copy_missing_objects(
     tips: &BTreeSet<ObjectId>,
 ) -> Result<usize, GitError> {
     let mut visited = BTreeSet::new();
-    let mut cache = ClosureCache::from_existing_refs(dst);
+    let mut cache = ClosureCache::new();
     let mut stack: Vec<ObjectId> = tips.iter().copied().collect();
     let mut pending_write: Vec<ObjectId> = Vec::new();
 
@@ -261,21 +261,9 @@ pub(super) struct ClosureCache {
 }
 
 impl ClosureCache {
-    pub(super) fn from_existing_refs(repo: &gix::Repository) -> Self {
-        let mut verified = BTreeSet::new();
-        if let Ok(platform) = repo.references()
-            && let Ok(iter) = platform.all()
-        {
-            for reference in iter.flatten() {
-                if let Some(id) = reference.try_id()
-                    && repo.objects.exists(&id.detach())
-                {
-                    verified.insert(id.detach());
-                }
-            }
-        }
+    pub(super) const fn new() -> Self {
         Self {
-            verified,
+            verified: BTreeSet::new(),
             incomplete: BTreeSet::new(),
         }
     }

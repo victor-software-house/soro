@@ -9,11 +9,13 @@ use soro_core::{
     load_catalog,
 };
 use soro_sdk::{
-    FindingSeverity, RepoFilter, SyncRequest, git::head_commit_hex, probe_live_branch_tips,
-    sync_catalog,
+    FindingSeverity, RepoFilter, SdkError, SyncRequest, git::head_commit_hex,
+    probe_live_branch_tips, sync_catalog,
 };
 
-use crate::common::{SyncProbeFixture, stage_sync_and_probe_fixture};
+use crate::common::{
+    SyncProbeFixture, stage_sync_and_probe_fixture, stage_unreachable_ssh_catalog,
+};
 
 fn locked_entry(upstream: String, branch: &str) -> LockedRepo {
     LockedRepo {
@@ -113,4 +115,28 @@ async fn sync_catalog_covers_bare_branch_detached_and_probe_fallbacks() {
     .expect("dry run succeeds");
     assert!(dry.dry_run);
     drop(fixture.dir);
+}
+
+#[tokio::test]
+async fn sync_and_probe_exercise_ssh_fallback_paths() {
+    let (dir, catalog_path, upstream) = stage_unreachable_ssh_catalog();
+    let catalog = load_catalog(&catalog_path).expect("loads ssh catalog");
+
+    let sync_err = sync_catalog(&catalog, &SyncRequest::builder().build())
+        .await
+        .expect_err("unreachable ssh sync fails");
+    assert!(matches!(
+        sync_err,
+        SdkError::SyncPartialFailure { failures: _ }
+    ));
+
+    let lock = CatalogLock {
+        schema: LOCK_SCHEMA_VERSION,
+        repos: BTreeMap::from([("ssh_repo".to_owned(), locked_entry(upstream, "main"))]),
+    };
+    let keys = BTreeSet::from(["ssh_repo".to_owned()]);
+    let report = probe_live_branch_tips(&catalog, &lock, &keys).await;
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].repo_key, "ssh_repo");
+    drop(dir);
 }

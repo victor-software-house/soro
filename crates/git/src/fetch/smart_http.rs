@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, str, time::Duration};
 
 use ctl_git::{
     AllowedHosts, HttpAuth,
-    gix::{self, ObjectId, objs::Exists as _},
+    gix::{self, ObjectId},
 };
 use reqwest::{
     StatusCode,
@@ -82,7 +82,7 @@ fn collect_missing_wants(
     snapshot: &RemoteRefSnapshot,
 ) -> Result<Vec<ObjectId>, GitError> {
     let mut wants = BTreeSet::new();
-    let mut cache = ClosureCache::from_existing_refs(dst);
+    let mut cache = ClosureCache::new();
     for hex in snapshot.branches.values().chain(snapshot.tags.values()) {
         let oid = parse_oid(hex)?;
         if !is_object_closure_present(dst, oid, &mut cache) {
@@ -93,11 +93,12 @@ fn collect_missing_wants(
 }
 
 fn verify_wants_present(dst: &gix::Repository, wants: &[ObjectId]) -> Result<(), GitError> {
+    let mut cache = ClosureCache::new();
     for &oid in wants {
-        if !dst.objects.exists(&oid) {
+        if !is_object_closure_present(dst, oid, &mut cache) {
             return Err(GitError::Object {
                 oid: oid.to_string(),
-                reason: "requested object missing after pack unpack".to_owned(),
+                reason: "requested object closure incomplete after pack unpack".to_owned(),
             });
         }
     }
