@@ -82,9 +82,10 @@ fn collect_missing_wants(
     snapshot: &RemoteRefSnapshot,
 ) -> Result<Vec<ObjectId>, GitError> {
     let mut wants = BTreeSet::new();
+    let mut verified = BTreeSet::new();
     for hex in snapshot.branches.values().chain(snapshot.tags.values()) {
         let oid = parse_oid(hex)?;
-        if !is_object_closure_present(dst, oid) {
+        if !is_object_closure_present(dst, oid, &mut verified) {
             wants.insert(oid);
         }
     }

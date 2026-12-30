@@ -178,6 +178,7 @@ pub(crate) struct SyncProbeFixture {
 }
 
 #[cfg(all(feature = "git", feature = "tasks"))]
+#[expect(clippy::expect_used, reason = "integration test helper")]
 pub(crate) fn stage_sync_and_probe_fixture() -> SyncProbeFixture {
     let dir = temp_workspace();
     let up_a = dir.path().join("up-a");
@@ -250,10 +251,11 @@ pub(crate) fn stage_sync_and_probe_fixture() -> SyncProbeFixture {
         format!("    upstream: {up_b_str}"),
         "  cached_broken:".to_owned(),
         format!("    upstream: {missing_str}"),
-        "    path: repos/branch_b".to_owned(),
+        "    path: branch_b".to_owned(),
+        "    checkout: remote".to_owned(),
         "  uncached_broken:".to_owned(),
         format!("    upstream: {missing_str}"),
-        "    path: repos/missing".to_owned(),
+        "    path: missing".to_owned(),
     ]
     .join("\n");
     let probe_path = ws.join("probe.yaml");

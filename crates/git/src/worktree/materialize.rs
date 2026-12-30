@@ -29,7 +29,7 @@ const fn component_options() -> ComponentOptions {
     ComponentOptions {
         protect_windows: cfg!(windows),
         protect_hfs: cfg!(target_os = "macos"),
-        protect_ntfs: cfg!(windows),
+        protect_ntfs: true,
     }
 }
 
@@ -268,6 +268,75 @@ fn ensure_real_directory(abs: &Path) -> Result<(), GitError> {
         path: abs.to_path_buf(),
         source,
     })
+}
+
+pub(super) fn preflight_dir_replacements(
+    workdir: &Path,
+    old_paths: &BTreeSet<PathBuf>,
+    new_paths: &BTreeSet<PathBuf>,
+) -> Result<(), GitError> {
+    for rel in new_paths {
+        let abs = workdir.join(rel);
+        let Ok(meta) = abs.symlink_metadata() else {
+            continue;
+        };
+        if meta.file_type().is_dir() && dir_has_untracked_entries(workdir, &abs, old_paths)? {
+            return Err(GitError::Protocol {
+                message: format!(
+                    "cannot replace non-empty directory `{}` with file",
+                    rel.display()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn dir_has_untracked_entries(
+    workdir: &Path,
+    start_dir: &Path,
+    old_paths: &BTreeSet<PathBuf>,
+) -> Result<bool, GitError> {
+    let mut stack = vec![start_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|source| GitError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        if scan_dir_entries(workdir, &dir, entries, old_paths, &mut stack)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn scan_dir_entries(
+    workdir: &Path,
+    dir: &Path,
+    entries: fs::ReadDir,
+    old_paths: &BTreeSet<PathBuf>,
+    stack: &mut Vec<PathBuf>,
+) -> Result<bool, GitError> {
+    for entry_res in entries {
+        let entry = entry_res.map_err(|source| GitError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        let meta = path.symlink_metadata().map_err(|source| GitError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if meta.file_type().is_dir() {
+            if entry.file_name() == ".git" {
+                return Ok(true);
+            }
+            stack.push(path);
+        } else if !old_paths.contains(path.strip_prefix(workdir).unwrap_or(&path)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn prepare_file_slot(abs: &Path) -> Result<(), GitError> {

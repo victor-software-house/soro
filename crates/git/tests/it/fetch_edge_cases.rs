@@ -47,7 +47,7 @@ fn checkout_rejects_gitattributes_external_filter_and_bare_repo_and_unknown_ref(
     let bare_err = checkout_worktree_ref(&bare_dir, "origin", CheckoutTarget::DefaultBranch)
         .expect_err("bare repo cannot materialize worktree");
     assert!(
-        matches!(bare_err, GitError::Protocol { .. }),
+        matches!(bare_err, GitError::Protocol { message: _ }),
         "expected protocol error for bare checkout, got {bare_err:?}"
     );
 
@@ -71,7 +71,7 @@ fn checkout_rejects_gitattributes_external_filter_and_bare_repo_and_unknown_ref(
     let filter_err = checkout_worktree_ref(&clone_dir, "origin", CheckoutTarget::DefaultBranch)
         .expect_err("external filter must abort checkout");
     assert!(
-        matches!(filter_err, GitError::Protocol { .. }),
+        matches!(filter_err, GitError::Protocol { message: _ }),
         "expected protocol error for .gitattributes filter, got {filter_err:?}"
     );
 
@@ -79,7 +79,7 @@ fn checkout_rejects_gitattributes_external_filter_and_bare_repo_and_unknown_ref(
         checkout_worktree_ref(&clone_dir, "origin", CheckoutTarget::Branch("nonexistent"))
             .expect_err("unknown branch fails");
     assert!(
-        matches!(missing_err, GitError::Object { .. }),
+        matches!(missing_err, GitError::Object { oid: _, reason: _ }),
         "expected object error for unknown branch, got {missing_err:?}"
     );
 }
@@ -228,12 +228,14 @@ mod smart_http_edge_cases {
         out
     }
 
+    #[expect(clippy::expect_used, reason = "integration test helper")]
     fn zlib_compress(raw: &[u8]) -> Vec<u8> {
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
         enc.write_all(raw).expect("compresses");
         enc.finish().expect("finishes")
     }
 
+    #[expect(clippy::expect_used, reason = "integration test helper")]
     fn push_pack_entry_header(out: &mut Vec<u8>, obj_type: u8, mut size: usize) {
         let mut byte = (obj_type << 4) | u8::try_from(size & 0x0f).expect("4 bits");
         size >>= 4;
@@ -251,6 +253,7 @@ mod smart_http_edge_cases {
         }
     }
 
+    #[expect(clippy::expect_used, reason = "integration test helper")]
     fn finalize_pack(mut body: Vec<u8>) -> Vec<u8> {
         let mut hasher = hash::hasher(HashKind::Sha1);
         hasher.update(&body);
@@ -259,6 +262,7 @@ mod smart_http_edge_cases {
         body
     }
 
+    #[expect(clippy::expect_used, reason = "integration test helper")]
     fn build_tagged_pack() -> (ObjectId, ObjectId, Vec<u8>) {
         let tmp = temp_workspace();
         let repo = gix::init_bare(tmp.path()).expect("init bare");
@@ -509,7 +513,10 @@ mod smart_http_edge_cases {
         .expect("join")
         .expect_err("malformed pack must fail");
         assert!(
-            matches!(err, GitError::Protocol { .. } | GitError::Object { .. }),
+            matches!(
+                err,
+                GitError::Protocol { message: _ } | GitError::Object { oid: _, reason: _ }
+            ),
             "expected protocol/object error, got {err:?}"
         );
     }
@@ -583,7 +590,15 @@ mod smart_http_edge_cases {
         .expect("join")
         .expect_err("error response must fail");
         assert!(
-            matches!(err, GitError::Protocol { .. } | GitError::HttpStatus { .. }),
+            matches!(
+                err,
+                GitError::Protocol { message: _ }
+                    | GitError::HttpStatus {
+                        phase: _,
+                        status: _,
+                        message: _,
+                    }
+            ),
             "expected protocol or http status error, got {err:?}"
         );
     }

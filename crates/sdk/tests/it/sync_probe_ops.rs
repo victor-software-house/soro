@@ -20,7 +20,7 @@ async fn sync_catalog_covers_bare_branch_detached_and_probe_fallbacks() {
     let fixture = stage_sync_and_probe_fixture();
     let catalog = load_catalog(&fixture.catalog_path).expect("loads catalog");
 
-    let first = sync_catalog(&catalog, &SyncRequest::builder().run_hooks(true).build())
+    let first = sync_catalog(&catalog, &SyncRequest::builder().run_hooks().build())
         .await
         .expect("first sync succeeds");
     assert_eq!(first.repos.len(), 3);
@@ -33,7 +33,7 @@ async fn sync_catalog_covers_bare_branch_detached_and_probe_fallbacks() {
         Some(fixture.rev_a.as_str())
     );
 
-    let second = sync_catalog(&catalog, &SyncRequest::builder().run_hooks(true).build())
+    let second = sync_catalog(&catalog, &SyncRequest::builder().run_hooks().build())
         .await
         .expect("second sync runs post_sync");
     assert!(second.repos.iter().all(|row| row.action == "updated"));
@@ -118,7 +118,7 @@ async fn sync_catalog_covers_bare_branch_detached_and_probe_fallbacks() {
         &catalog,
         &SyncRequest::builder()
             .filter(RepoFilter::default())
-            .dry_run(true)
+            .dry_run()
             .build(),
     )
     .await

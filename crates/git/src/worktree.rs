@@ -14,8 +14,8 @@ use ctl_git::gix::{
 
 use self::materialize::{
     build_validated_index, collect_head_tree_paths, collect_validated_tree_paths,
-    ensure_no_unsupported_checkout_filters, materialize_tree, remove_stale_paths,
-    write_validated_index,
+    ensure_no_unsupported_checkout_filters, materialize_tree, preflight_dir_replacements,
+    remove_stale_paths, write_validated_index,
 };
 use crate::{
     checkout::{is_ancestor, is_worktree_dirty},
@@ -144,6 +144,7 @@ pub fn checkout_worktree_ref(
     let index_state = build_validated_index(&repo, tree_oid)?;
     let new_paths = collect_validated_tree_paths(&repo, tree_oid)?;
     ensure_no_unsupported_checkout_filters(&repo, tree_oid, &new_paths)?;
+    preflight_dir_replacements(workdir, &old_paths, &new_paths)?;
 
     // Remove stale paths before writing so directory/file/symlink replacements
     // never collide.

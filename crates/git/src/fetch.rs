@@ -216,11 +216,12 @@ fn copy_missing_objects(
     tips: &BTreeSet<ObjectId>,
 ) -> Result<usize, GitError> {
     let mut visited = BTreeSet::new();
+    let mut verified = BTreeSet::new();
     let mut stack: Vec<ObjectId> = tips.iter().copied().collect();
     let mut pending_write: Vec<ObjectId> = Vec::new();
 
     while let Some(oid) = stack.pop() {
-        if !visited.insert(oid) || is_object_closure_present(dst, oid) {
+        if !visited.insert(oid) || is_object_closure_present(dst, oid, &mut verified) {
             continue;
         }
         let obj = src.find_object(oid).map_err(|err| GitError::Object {
@@ -254,11 +255,15 @@ fn copy_missing_objects(
     Ok(written)
 }
 
-pub(super) fn is_object_closure_present(repo: &gix::Repository, root_oid: ObjectId) -> bool {
+pub(super) fn is_object_closure_present(
+    repo: &gix::Repository,
+    root_oid: ObjectId,
+    verified: &mut BTreeSet<ObjectId>,
+) -> bool {
     let mut visited = BTreeSet::new();
     let mut stack = vec![root_oid];
     while let Some(oid) = stack.pop() {
-        if !visited.insert(oid) {
+        if verified.contains(&oid) || !visited.insert(oid) {
             continue;
         }
         let Ok(obj) = repo.find_object(oid) else {
@@ -268,6 +273,7 @@ pub(super) fn is_object_closure_present(repo: &gix::Repository, root_oid: Object
             return false;
         }
     }
+    verified.append(&mut visited);
     true
 }
 
