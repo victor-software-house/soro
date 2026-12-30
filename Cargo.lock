@@ -3193,6 +3193,7 @@ dependencies = [
  "bok",
  "ctl-fixture",
  "ctl-git",
+ "flate2",
  "reqwest",
  "rstest",
  "serde",

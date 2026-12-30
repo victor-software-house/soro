@@ -62,6 +62,11 @@ pub(crate) fn temp_workspace() -> TempDir {
 }
 
 #[expect(clippy::expect_used, reason = "integration test helper")]
+pub(crate) fn create_test_dir(path: &Path) {
+    fs::create_dir_all(path).expect("creates test directory");
+}
+
+#[expect(clippy::expect_used, reason = "integration test helper")]
 pub(crate) fn write_test_file(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("creates parent directory");
