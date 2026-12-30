@@ -70,3 +70,26 @@ checksum = "sha256:7263bd64b50c92107b132bce734b365318ac87cdfa6d020b471795fd99c0b
 url = "https://github.com/evilmartians/lefthook/releases/download/v2.3.3/lefthook_2.3.3_MacOS_arm64.gz"
 url_api = "https://api.github.com/repos/evilmartians/lefthook/releases/assets/878351725"
 provenance = "github-attestations"
+
+[[tools."packslip:victor-software-house/qctl"]]
+version = "0.8.0-rc.11"
+backend = "packslip:victor-software-house/qctl"
+specifiers = ["0.8.0-rc.11"]
+
+[tools."packslip:victor-software-house/qctl"."platforms.linux-arm64"]
+checksum = "sha256:9be8cc17b299f66e2a23964b64b746f8baa68019e5fb7cc4f9179a42a591486a"
+url = "https://github.com/victor-software-house/qctl/releases/download/v0.8.0-rc.11/qctl_0.8.0-rc.11_linux_arm64.tar.gz"
+signer = "sigstore-oidc:https://github.com/victor-software-house/verctl/.github/workflows/release.yml"
+repository_ids = { repository = "1336353955" }
+
+[tools."packslip:victor-software-house/qctl"."platforms.linux-x64"]
+checksum = "sha256:5e19d4e66345e5bf7687c17412808bc0231f054020c693d655d34471e1788557"
+url = "https://github.com/victor-software-house/qctl/releases/download/v0.8.0-rc.11/qctl_0.8.0-rc.11_linux_x64.tar.gz"
+signer = "sigstore-oidc:https://github.com/victor-software-house/verctl/.github/workflows/release.yml"
+repository_ids = { repository = "1336353955" }
+
+[tools."packslip:victor-software-house/qctl"."platforms.macos-arm64"]
+checksum = "sha256:ffa9a8babceb59579b352d6200ecd032d9d3fb57a6acb6bf83819cf5861863ab"
+url = "https://github.com/victor-software-house/qctl/releases/download/v0.8.0-rc.11/qctl_0.8.0-rc.11_macos_arm64.tar.gz"
+signer = "sigstore-oidc:https://github.com/victor-software-house/verctl/.github/workflows/release.yml"
+repository_ids = { repository = "1336353955" }

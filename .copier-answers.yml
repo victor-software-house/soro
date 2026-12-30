@@ -93,7 +93,7 @@ linux_image: ubuntu-26.04
 max_width: 100
 merge_queue: true
 merge_queue_cancel_lower: true
-mise_experimental: false
+mise_experimental: true
 mise_project_tools_only: true
 mise_task_dirs:
 - .mise-tasks
