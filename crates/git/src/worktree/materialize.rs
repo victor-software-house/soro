@@ -13,7 +13,7 @@ use ctl_git::gix::{
     self, ObjectId,
     index::{File as IndexFile, State as IndexState, write::Options as IndexWriteOptions},
     objs::tree::EntryKind,
-    validate::path::component::{Options as ComponentOptions, name as validate_component},
+    validate::path::component::{self, Options as ComponentOptions},
 };
 use soro_core::GlobMatcher;
 
@@ -182,7 +182,7 @@ fn collect_filter_patterns(text: &str, patterns: &mut Vec<String>) {
 }
 
 fn validate_tree_entry_name(raw: &[u8]) -> Result<String, GitError> {
-    let _ = validate_component(raw.into(), ComponentOptions::default()).map_err(|err| {
+    let _ = component(raw.into(), None, ComponentOptions::default()).map_err(|err| {
         GitError::Protocol {
             message: format!("unsafe tree entry name: {err}"),
         }
