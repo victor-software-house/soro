@@ -305,7 +305,7 @@ mod smart_http_edge_cases {
             name: "v1.0.0".into(),
             tagger: Some(sig),
             message: "release v1\n".into(),
-            pgp_signature: None,
+            signature: None,
         };
         let mut tag_bytes = Vec::new();
         tag.write_to(&mut tag_bytes).expect("encodes tag");

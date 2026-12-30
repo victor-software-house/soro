@@ -118,8 +118,10 @@ fn collect_probe_target(
     Some((upstream, branch_names, checkout_dir))
 }
 
+type ProbeTaskOutput = (String, PathBuf, Result<BTreeMap<String, String>, String>);
+
 async fn collect_probe_report(
-    join_set: &mut JoinSet<(String, PathBuf, Result<BTreeMap<String, String>, String>)>,
+    join_set: &mut JoinSet<ProbeTaskOutput>,
     task_keys: &BTreeMap<TaskId, String>,
 ) -> LiveBranchProbeReport {
     let mut report = LiveBranchProbeReport::default();
@@ -132,7 +134,7 @@ async fn collect_probe_report(
 }
 
 fn record_probe_join(
-    joined: Result<(String, PathBuf, Result<BTreeMap<String, String>, String>), JoinError>,
+    joined: Result<ProbeTaskOutput, JoinError>,
     task_keys: &BTreeMap<TaskId, String>,
     report: &mut LiveBranchProbeReport,
     ordered_failures: &mut BTreeMap<String, ProbeFailure>,
