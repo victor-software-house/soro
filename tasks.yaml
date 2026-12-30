@@ -1,0 +1,249 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/victor-software-house/qctl/main/schema/tasks.schema.json
+schema_version: 6
+prefix: SORO
+style:
+  timezone: "-03:00"
+active: null
+queue:
+  - id: SORO-001
+    title: Wire end-to-end mirror sync pipeline into soro-sdk and CLI
+    scope: crates/sdk, crates/forge, crates/cli
+    outcome: >-
+      Running soro sync and soro lock executes full additive mirror sync via
+      soro-core::plan, soro-git, and soro-forge with zero unlinked transport or forge code.
+    blocked_by: []
+    acceptance:
+      - soro sync and soro lock invoke soro_core::plan::plan_repo_sync, soro_forge (probe_github_batch, provision_mirror, audit_mirror_rulesets, sync_release), and soro_git::push so upstream probing, mirror provisioning, additive ref pushes, divergence archiving, and release copying run end to end.
+      - Mirror creation disables Actions before the first push, patches only managed custom properties without clearing unrelated org properties, audits rulesets, exits non-zero on diverged branches or moved tags after archiving under diverged/, and persists repo_id plus ref state to catalog.lock.
+      - soro sync --reconcile re-applies mirror provisioning and ruleset checks on already provisioned mirrors, while default sync skips write API calls when catalog.lock matches.
+    notes:
+      - 2026-12-30 03:35, P0 audit finding, soro_forge, soro_git::push, and soro_core::plan::plan_repo_sync have zero callers in crates/sdk/src and crates/cli/src (crates/sdk/src/lib.rs only re-exports soro_forge).
+      - 2026-12-30 03:35, sync_catalog and lock_catalog currently operate only on local checkouts and copy prior lockfile mirror metadata forward without live probing or mirror writes.
+      - 2026-12-30 03:35, soro-forge::provision::patch_custom_properties writes value=None for existing org properties absent from mirror.custom_properties, which would clear unrelated org properties unless scoped to managed keys.
+
+  - id: SORO-002
+    title: >-
+      Replace external git subprocess shellouts in soro-sdk sync with pure-Rust
+      soro-git
+    scope: crates/sdk, crates/git
+    outcome: >-
+      Local and HTTPS sync, checkout, fast-forward merge, ref inspection, and live
+      branch probing run in pure Rust through gix and ctl-git without requiring an
+      external git binary.
+    blocked_by: []
+    acceptance:
+      - All 10 .program("git") call sites in crates/sdk/src/ops/sync.rs (fetch --prune, remote set-head, checkout, merge --ff-only, symbolic-ref, ls-remote, rev-parse) are replaced for local and HTTPS remotes by pure-Rust soro-git and gix operations.
+      - Live branch tip probing in soro check uses soro_git::discover_upload_refs over Smart HTTP info/refs for HTTPS remotes instead of shelling out to git ls-remote.
+      - Integration tests pass in a hermetic environment with git removed from PATH for local bare and HTTPS wiremock remotes.
+    notes:
+      - 2026-12-30 03:35, P0 audit finding, crates/sdk/src/ops/sync.rs invokes .program("git") at 10 sites (lines 159, 179, 231, 261, 277, 295, 319, 342, 383, 518), violating the pure-Rust gix and ctl-git architecture.
+
+  - id: SORO-003
+    title: >-
+      Wire soro-daemon warm cache into CLI and implement refresh_secs background
+      worker
+    scope: crates/daemon, crates/sdk, crates/cli
+    outcome: >-
+      The background unixd daemon actively warms upstream ref tips on refresh_secs
+      intervals for registered catalogs and accelerates soro status, check, and sync over
+      the Unix socket.
+    blocked_by:
+      - SORO-001
+      - SORO-002
+    acceptance:
+      - BoundDaemon::serve runs an event-driven refresh worker governed by DaemonConfig.refresh_secs with bounded concurrency and zero idle CPU spin when disabled or when no catalogs are registered.
+      - soro status, soro check, and soro sync consult a running daemon via GetWarmEntry and PrePushCheck when available, populate cache entries via PutWarmEntry after live probes, and fall back cleanly when no daemon socket is present.
+      - Daemon integration tests verify periodic refresh ticks, warm-cache hits, stale detection, graceful shutdown drain, and socket-absent fallback.
+    notes:
+      - 2026-12-30 03:35, P0 audit finding, DaemonConfig.refresh_secs has zero readers in crates/daemon or crates/sdk, BoundDaemon::serve has no refresh worker, and DaemonClient is called only by soro daemon stop and status.
+
+  - id: SORO-004
+    title: Support GitLab HTTPS, wiki remotes, and SCP-style SSH upstreams
+    scope: crates/git, crates/forge, crates/sdk
+    outcome: >-
+      Catalogs mixing GitHub HTTPS, GitLab HTTPS and wiki URLs, and SCP-style SSH
+      remotes sync and rate-limit per host cleanly.
+    blocked_by:
+      - SORO-001
+      - SORO-002
+    acceptance:
+      - upstream_host extracts the host from both scheme URLs and SCP-style git@host:owner/repo.git URLs so per-host concurrency caps apply to SSH remotes.
+      - Mirror sync probes non-GitHub HTTPS remotes including GitLab repositories and .wiki.git repositories via Smart HTTP info/refs without failing on GitHub-only GraphQL queries.
+      - Integration tests verify SCP host parsing, GitLab HTTPS and wiki ref probing, and mixed-forge catalogs.
+    notes:
+      - 2026-12-30 03:35, Audit found upstream_host collapsing all git@host:path URLs to local and forge probing assuming GitHub GraphQL for every mirror.
+
+  - id: SORO-005
+    title: >-
+      Align submodule checkouts, parent gitlinks, and frozen mirrors with private
+      mirrors
+    scope: crates/core, crates/git, crates/sdk
+    outcome: >-
+      Submodule checkouts bind to their configured private mirror URL, keep parent
+      gitlinks synchronized, and honor frozen or upstream-deleted mirror states.
+    blocked_by:
+      - SORO-001
+    acceptance:
+      - When a submodule entry configures a private mirror, .gitmodules and the local submodule origin point at the mirror URL rather than upstream, and explicit per-repo mirror URL and release slug overrides are supported.
+      - soro sync updates parent repository submodule gitlink entries safely without touching dirty worktrees.
+      - Manifest entries marked frozen with an optional reason or locked as upstream-deleted skip upstream network fetches, preserve the private mirror read-only, and pass soro check without false errors.
+    notes:
+      - 2026-12-30 03:35, Audit found sync_single_repo and expected_submodule_entries always writing upstream URLs and lacking parent gitlink updates plus frozen mirror semantics.
+
+  - id: SORO-006
+    title: Close three-level workspace manifest parity gaps for multi-repo inventory
+    scope: crates/core, crates/sdk, crates/cli
+    outcome: >-
+      Three-level home, workspace, and group catalogs replace legacy multi-repo
+      inventory manifests without awkward per-file workarounds.
+    blocked_by: []
+    acceptance:
+      - discover_catalog locates home dotfiles such as ~/.catalog.{yaml,toml,json} in addition to project files, and imported child catalogs inherit or default local paths without injecting an unintended repos/ segment.
+      - 'soro sync supports opting into sync: false entries for targeted on-demand clones via --include-unsynced without relaxing sync: false globally.'
+      - 'Catalog schemas support repo desc, branch alias for pin, recursive submodule clone policy, targets with all: true, top-level default shell, --tags and --paths selection shorthands, and working sync_gitignore updates.'
+    notes:
+      - '2026-12-30 03:35, Audit found sync_gitignore parsed but unimplemented, no opt-in override for sync: false on-demand clones, no home dotfile discovery, and catalog.dir defaulting to repos on every imported child file.'
+
+  - id: SORO-007
+    title: Align forkctl JSON integration with real forkctl status output
+    scope: crates/sdk
+    outcome: >-
+      soro status --forks and soro check --forks parse real forkctl status --format
+      json output and report accurate lag against upstream mirrors.
+    blocked_by: []
+    acceptance:
+      - crates/sdk/src/forkctl.rs deserializes the real forkctl StatusResult JSON contract rather than synthetic top-level behind and ahead keys.
+      - Integration tests lock real-shape forkctl status JSON fixtures covering up-to-date, lagging, and missing fork checkouts.
+    notes:
+      - 2026-12-30 03:35, Audit verified forkctl emits repository, manifest, current_branch, downstream, upstream, base, patches, and check fields rather than top-level behind and ahead integers.
+
+  - id: SORO-008
+    title: Replace hand-built GraphQL strings in soro-forge with compile-time cynic queries
+    scope: crates/forge
+    outcome: >-
+      GitHub GraphQL repo probing in soro-forge is statically typed and
+      schema-checked through ctl-forge cynic instead of string formatting.
+    blocked_by: []
+    acceptance:
+      - crates/forge/src/github_probe/wire.rs uses ctl-forge cynic typed query structs with zero hand-assembled GraphQL query strings.
+      - Existing wiremock probe tests covering batching, rename detection, deletion detection, and partial errors pass with identical behavior.
+    notes:
+      - 2026-12-30 03:35, P1 audit finding, crates/forge/src/github_probe/wire.rs currently builds raw GraphQL query strings manually.
+
+  - id: SORO-009
+    title: Wire pre_commit and pre_push lifecycle hooks into CLI commands
+    scope: crates/sdk, crates/cli
+    outcome: >-
+      Catalogs declaring hooks.pre_commit and hooks.pre_push can execute them
+      directly from soro and Git hook integrations.
+    blocked_by:
+      - SORO-001
+      - SORO-003
+    acceptance:
+      - soro exposes a CLI command (such as soro hook run pre-commit|pre-push or check --pre-push) that executes HooksConfig.pre_commit and HooksConfig.pre_push alongside pre-push mirror freshness checks.
+      - Integration tests verify both pre_commit and pre_push hook execution, argv and env isolation, failure propagation, and skip behavior when no hooks are declared.
+    notes:
+      - 2026-12-30 03:35, P1 audit finding, HooksConfig defines pre_commit and pre_push in crates/core/src/model.rs, but only post_clone and post_sync are ever invoked.
+
+  - id: SORO-010
+    title: Configure Copier feature_sets for real CI feature-matrix coverage
+    scope: .copier-answers.yml, mise-tasks/check/features.sh
+    outcome: >-
+      CI verify:features checks meaningful compound feature combinations across soro
+      crates in addition to single-feature isolation.
+    blocked_by: []
+    acceptance:
+      - .copier-answers.yml declares compound feature_sets for soro-core, soro-git, soro-forge, soro-daemon, and soro-sdk, and template drift plus verify:features pass in CI.
+      - Every advertised feature combination compiles cleanly with warnings denied under mise run check:features.
+    notes:
+      - 2026-12-30 03:35, P1 audit finding, .copier-answers.yml currently sets feature_sets to an empty list.
+
+  - id: SORO-011
+    title: >-
+      Clear ast-grep rubric warnings, split oversized modules, and adopt declarative
+      doc! views
+    scope: crates/cli, crates/sdk, crates/git, crates/core
+    outcome: >-
+      Every workspace crate passes lint:patterns with zero warnings, stays under the
+      500-line soft file limit, and follows the declarative Rust rubric.
+    blocked_by:
+      - SORO-001
+      - SORO-002
+      - SORO-006
+    acceptance:
+      - mise run lint:patterns reports zero warnings across the workspace, migrating crates/cli/src/presentation.rs to ctl-core doc! and text! macros and removing no-manual-field-projection-warn, no-early-return-ladder-warn, and no-long-if-else-chain diagnostics.
+      - crates/sdk/src/ops.rs, crates/sdk/src/ops/sync.rs, and crates/git/src/checkout/dirty.rs are split by domain concern so every non-test source file stays within 500 lines.
+      - 'Multi-bool option structs and owned wildcard matches such as commands.rs parallel/serial matching are replaced with explicit enums and exhaustive matches, and redundant test #[expect] attributes are removed.'
+    notes:
+      - 2026-12-30 03:35, Audit measured 25 ast-grep warnings (15 field-projection, 5 imperative text builder, 4 early-return ladder, 1 long if-else) and three source files over 500 lines (762, 761, and 605 lines).
+
+  - id: SORO-012
+    title: >-
+      Verify packslip global install, native skill projection, and pre-cutover
+      readiness
+    scope: crates/cli, .config/ver.toml, .config/packslip.toml, docs
+    outcome: >-
+      Signed soro release binaries and native skill stubs install cleanly via
+      packslip across macOS arm64 and Linux hosts, and soro skill provides standalone guidance
+      ready for workspace and mirror cutover.
+    blocked_by:
+      - SORO-001
+      - SORO-002
+      - SORO-003
+      - SORO-004
+      - SORO-005
+      - SORO-006
+      - SORO-007
+      - SORO-008
+      - SORO-009
+      - SORO-010
+      - SORO-011
+    acceptance:
+      - packslip:victor-software-house/soro installs and verifies cleanly on macOS arm64 and Linux x64 and arm64 hosts with native share/skills/soro projection, and any glibc vs musl TLS or DNS resolution caveats are resolved or covered by release targets.
+      - 'soro skill and its topic guides document three-level workspace catalogs, on-demand sync: false clones, private mirror provisioning, forkctl lag checks, pre-push hooks, and scheduled CI mirror sync workflows.'
+      - A rehearsal against representative three-level workspace and multi-forge mirror catalogs passes check, dry-run sync, task fan-out, and release verification with zero regressions.
+    notes:
+      - 2026-12-30 03:35, Final pre-cutover readiness gate before global tool installation and migrating live workspace and mirror repositories.
+archive: []
+horizon:
+  - id: SORO-013
+    title: Evaluate pure-Rust SSH transport to drop the remaining SSH git fallback
+    scope: crates/git
+    outcome: SSH remotes probe, fetch, and push without spawning an external git binary.
+    reason: deferred
+    open: >-
+      Complete v0.1 cutover after SORO-002 removes local and HTTPS git subprocesses
+      and confirm SSH transport demand across real catalogs.
+
+  - id: SORO-014
+    title: Research first-class GitLab forge backend in soro-forge
+    scope: crates/forge
+    outcome: >-
+      GitLab-hosted private mirrors support numeric project ID rename tracking,
+      provisioning, and release asset mirroring.
+    reason: research
+    open: >-
+      Revisit when a catalog requires GitLab-hosted destination mirrors or GitLab
+      release asset copying beyond read-only GitLab upstreams.
+
+  - id: SORO-015
+    title: Evaluate a soro import command for legacy workspace and mirror manifests
+    scope: crates/core, crates/cli
+    outcome: >-
+      Legacy multi-repo and mirror manifests convert deterministically into schema v1
+      catalog files.
+    reason: evaluation
+    open: >-
+      Decide during cutover planning whether one-time migration suffices or a
+      reusable importer subcommand pays for its maintenance.
+
+  - id: SORO-016
+    title: Enable Gungraun instruction and allocation benchmarks for large catalogs
+    scope: bench, .copier-answers.yml
+    outcome: >-
+      Catalog load, target expression matching, and lockfile hashing carry
+      deterministic instruction and allocation regression gates on 200+ repo workspaces.
+    reason: evaluation
+    open: >-
+      Enable rust_perf once post-cutover workspace size and measured hot paths
+      justify a dedicated bench workspace.

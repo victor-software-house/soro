@@ -5,6 +5,8 @@ min_version = "2026.12.20"
 # Every tool comes from the locks, whether a config file, a task or the command
 # line needs it. A tool with no entry fails instead of being looked up.
 locked = true
+# mise loads git:: task includes and [deps] providers only in experimental mode.
+experimental = true
 lockfile = true
 # The platforms CI and contributors use, from the platforms answer. Without
 # it, mise install fills every tool up to the platforms any tool already
@@ -26,8 +28,13 @@ locked = true
 
 # Give tasks only the tools that project config and the task declare, catching
 # undeclared global tool leaks locally before CI fails.
+# An includes list replaces the default task dirs, so mise-tasks comes first.
 [task_config]
 project_tools_only = true
+includes = [
+  "mise-tasks",
+  "git::https://github.com/victor-software-house/qctl.git//tasks/q?ref=v0.8.0-rc.11",
+]
 
 # mise's mr_boxington option wraps cargo with the tool named mr-boxington.
 # The alias points that name at the downstream mbx release.
