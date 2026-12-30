@@ -281,18 +281,51 @@ pub(super) fn is_object_closure_present(
         return false;
     }
     let mut visited = BTreeSet::new();
+    let mut referrer = BTreeMap::new();
     let mut stack = vec![root_oid];
     while let Some(oid) = stack.pop() {
         if cache.verified.contains(&oid) || !visited.insert(oid) {
             continue;
         }
+        let queued_from = stack.len();
         if cache.incomplete.contains(&oid) || !verify_object_and_queue(repo, oid, &mut stack) {
-            cache.incomplete.insert(root_oid);
+            mark_incomplete_chain(cache, &referrer, oid);
             return false;
         }
+        record_referrers(
+            stack.get(queued_from..).unwrap_or(&[]),
+            oid,
+            &visited,
+            &mut referrer,
+        );
     }
     cache.verified.append(&mut visited);
     true
+}
+
+fn mark_incomplete_chain(
+    cache: &mut ClosureCache,
+    referrer: &BTreeMap<ObjectId, ObjectId>,
+    start: ObjectId,
+) {
+    let mut current = Some(start);
+    while let Some(id) = current {
+        cache.incomplete.insert(id);
+        current = referrer.get(&id).copied();
+    }
+}
+
+fn record_referrers(
+    children: &[ObjectId],
+    parent: ObjectId,
+    visited: &BTreeSet<ObjectId>,
+    referrer: &mut BTreeMap<ObjectId, ObjectId>,
+) {
+    for &child in children {
+        if !visited.contains(&child) {
+            referrer.entry(child).or_insert(parent);
+        }
+    }
 }
 
 fn verify_object_and_queue(

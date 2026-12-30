@@ -202,11 +202,15 @@ fn checkout_handles_type_transitions_annotated_tags_and_preserves_populated_dirs
             .build(),
     )
     .expect("fetches v3");
-    write_test_file(&clone_dir.join("morph/untracked.txt"), "keep me\n");
+    write_test_file(&clone_dir.join(".git/info/exclude"), "morph/ignored.txt\n");
+    write_test_file(&clone_dir.join("morph/ignored.txt"), "keep me\n");
     let blocked = checkout_worktree_ref(&clone_dir, "origin", CheckoutTarget::Branch("main"))
-        .expect_err("untracked file in directory blocks file replacement");
-    assert!(matches!(blocked, GitError::Protocol { message: _ }));
-    fs::remove_file(clone_dir.join("morph/untracked.txt")).expect("removes untracked");
+        .expect_err("ignored file in directory blocks file replacement");
+    assert!(
+        matches!(blocked, GitError::Protocol { message: _ }),
+        "expected protocol error for non-empty dir replacement, got {blocked:?}"
+    );
+    fs::remove_file(clone_dir.join("morph/ignored.txt")).expect("removes ignored file");
 
     let v3_co = checkout_worktree_ref(&clone_dir, "origin", CheckoutTarget::Branch("main"))
         .expect("empty dir after stale removal transitions cleanly to file");

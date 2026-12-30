@@ -46,11 +46,15 @@ pub(super) fn fetch_smart_http(
     )?;
 
     let dst = open_repo(request.repo_dir)?;
-    let wants = collect_missing_wants(&dst, &discovered.snapshot)?;
+    let mut closure_cache = ClosureCache::new();
+    let wants = collect_missing_wants(&dst, &discovered.snapshot, &mut closure_cache)?;
     let objects_written = if wants.is_empty() {
         0
     } else {
-        let haves = collect_local_haves(&dst, request.remote_name);
+        let haves: Vec<ObjectId> = collect_local_haves(&dst, request.remote_name)
+            .into_iter()
+            .filter(|&oid| is_object_closure_present(&dst, oid, &mut closure_cache))
+            .collect();
         let pack = post_upload_pack(
             &discovered.resolved_base_url,
             &allowed,
@@ -80,12 +84,12 @@ pub(super) fn fetch_smart_http(
 fn collect_missing_wants(
     dst: &gix::Repository,
     snapshot: &RemoteRefSnapshot,
+    cache: &mut ClosureCache,
 ) -> Result<Vec<ObjectId>, GitError> {
     let mut wants = BTreeSet::new();
-    let mut cache = ClosureCache::new();
     for hex in snapshot.branches.values().chain(snapshot.tags.values()) {
         let oid = parse_oid(hex)?;
-        if !is_object_closure_present(dst, oid, &mut cache) {
+        if !is_object_closure_present(dst, oid, cache) {
             wants.insert(oid);
         }
     }
