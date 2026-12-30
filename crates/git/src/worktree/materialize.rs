@@ -25,11 +25,19 @@ enum BlobMode {
     Executable,
 }
 
+const fn component_options() -> ComponentOptions {
+    ComponentOptions {
+        protect_windows: cfg!(windows),
+        protect_hfs: cfg!(target_os = "macos"),
+        protect_ntfs: cfg!(windows),
+    }
+}
+
 pub(super) fn build_validated_index(
     repo: &gix::Repository,
     tree_oid: ObjectId,
 ) -> Result<IndexState, GitError> {
-    IndexState::from_tree(&tree_oid, &repo.objects, ComponentOptions::default()).map_err(|err| {
+    IndexState::from_tree(&tree_oid, &repo.objects, component_options()).map_err(|err| {
         GitError::Object {
             oid: tree_oid.to_string(),
             reason: format!("build index from tree: {err}"),
@@ -182,17 +190,18 @@ fn collect_filter_patterns(text: &str, patterns: &mut Vec<String>) {
 }
 
 fn validate_tree_entry_name(raw: &[u8]) -> Result<String, GitError> {
-    let _ = path::component(raw.into(), None, ComponentOptions::default()).map_err(|err| {
+    let _ = path::component(raw.into(), None, component_options()).map_err(|err| {
         GitError::Protocol {
             message: format!("unsafe tree entry name: {err}"),
         }
     })?;
     let name = String::from_utf8_lossy(raw).into_owned();
+    let has_forbidden_sep = name.contains(['/', '\0']) || (cfg!(windows) && name.contains('\\'));
     let unsafe_name = name.is_empty()
         || name == "."
         || name == ".."
         || name.eq_ignore_ascii_case(".git")
-        || name.contains(['/', '\\', '\0']);
+        || has_forbidden_sep;
     if unsafe_name {
         return Err(GitError::Protocol {
             message: format!("unsafe tree entry name `{name}`"),
@@ -262,14 +271,11 @@ fn ensure_real_directory(abs: &Path) -> Result<(), GitError> {
 }
 
 fn prepare_file_slot(abs: &Path) -> Result<(), GitError> {
-    if let Some(parent) = abs.parent() {
-        ensure_real_directory(parent)?;
-    }
     let Ok(meta) = abs.symlink_metadata() else {
         return Ok(());
     };
     if meta.file_type().is_dir() {
-        fs::remove_dir_all(abs).map_err(|source| GitError::Io {
+        fs::remove_dir(abs).map_err(|source| GitError::Io {
             path: abs.to_path_buf(),
             source,
         })

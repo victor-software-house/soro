@@ -254,38 +254,17 @@ fn copy_missing_objects(
     Ok(written)
 }
 
-pub(super) fn is_object_closure_present(repo: &gix::Repository, oid: ObjectId) -> bool {
-    if !repo.objects.exists(&oid) {
-        return false;
-    }
-    let Ok(obj) = repo.find_object(oid) else {
-        return false;
-    };
-    match obj.kind {
-        ObjKind::Blob => true,
-        ObjKind::Tag => repo
-            .find_tag(oid)
-            .ok()
-            .and_then(|tag| tag.target_id().ok())
-            .is_some_and(|target| repo.objects.exists(&target.detach())),
-        ObjKind::Commit => repo
-            .find_commit(oid)
-            .ok()
-            .and_then(|commit| commit.tree_id().ok())
-            .is_some_and(|tree| repo.objects.exists(&tree.detach())),
-        ObjKind::Tree => repo
-            .find_tree(oid)
-            .ok()
-            .is_some_and(|tree| tree_entries_present(repo, &tree)),
-    }
-}
-
-fn tree_entries_present(repo: &gix::Repository, tree: &gix::Tree<'_>) -> bool {
-    for entry_res in tree.iter() {
-        let Ok(entry) = entry_res else {
+pub(super) fn is_object_closure_present(repo: &gix::Repository, root_oid: ObjectId) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root_oid];
+    while let Some(oid) = stack.pop() {
+        if !visited.insert(oid) {
+            continue;
+        }
+        let Ok(obj) = repo.find_object(oid) else {
             return false;
         };
-        if entry.mode().kind() != EntryKind::Commit && !repo.objects.exists(entry.oid()) {
+        if queue_object_children(repo, oid, obj.kind, &mut stack).is_err() {
             return false;
         }
     }

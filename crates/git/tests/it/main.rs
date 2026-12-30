@@ -3,4 +3,5 @@
 mod checkout_dirty;
 mod common;
 mod fetch_checkout;
+mod fetch_edge_cases;
 mod git_ops;

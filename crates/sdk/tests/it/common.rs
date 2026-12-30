@@ -1,9 +1,11 @@
 //! Shared temp workspace helpers for `soro-sdk` integration tests.
 
-#[cfg(all(feature = "git", feature = "tasks"))]
-use std::process::Command;
 use std::{fs, path::Path};
+#[cfg(all(feature = "git", feature = "tasks"))]
+use std::{path::PathBuf, process::Command};
 
+#[cfg(all(feature = "git", feature = "tasks"))]
+use soro_sdk::git::head_commit_hex;
 use tempfile::{TempDir, tempdir};
 
 #[expect(clippy::expect_used, reason = "integration test helper")]
@@ -161,4 +163,110 @@ pub(crate) fn stage_conflicting_submodule_swap_workspace() -> TempDir {
     )
     .expect("writes conflict gitmodules");
     dir
+}
+
+#[cfg(all(feature = "git", feature = "tasks"))]
+pub(crate) struct SyncProbeFixture {
+    pub(crate) dir: TempDir,
+    pub(crate) ws: PathBuf,
+    pub(crate) catalog_path: PathBuf,
+    pub(crate) probe_path: PathBuf,
+    pub(crate) up_b: PathBuf,
+    pub(crate) missing_up: PathBuf,
+    pub(crate) rev_a: String,
+    pub(crate) rev_b_dev: String,
+}
+
+#[cfg(all(feature = "git", feature = "tasks"))]
+pub(crate) fn stage_sync_and_probe_fixture() -> SyncProbeFixture {
+    let dir = temp_workspace();
+    let up_a = dir.path().join("up-a");
+    let up_b = dir.path().join("up-b");
+    fs::create_dir_all(&up_a).expect("mkdir up-a");
+    fs::create_dir_all(&up_b).expect("mkdir up-b");
+
+    run_git(&up_a, &["init", "-b", "main"]);
+    run_git(&up_a, &["config", "user.name", "Test"]);
+    run_git(&up_a, &["config", "user.email", "test@example.test"]);
+    fs::write(up_a.join("a.txt"), "v1\n").expect("write a.txt");
+    run_git(&up_a, &["add", "."]);
+    run_git(&up_a, &["commit", "-m", "init a"]);
+    let rev_a = head_commit_hex(&up_a)
+        .expect("reads head")
+        .expect("head exists");
+
+    run_git(&up_b, &["init", "-b", "main"]);
+    run_git(&up_b, &["config", "user.name", "Test"]);
+    run_git(&up_b, &["config", "user.email", "test@example.test"]);
+    fs::write(up_b.join("b.txt"), "v1\n").expect("write b.txt");
+    run_git(&up_b, &["add", "."]);
+    run_git(&up_b, &["commit", "-m", "init b"]);
+    run_git(&up_b, &["checkout", "-b", "dev"]);
+    fs::write(up_b.join("dev.txt"), "dev\n").expect("write dev.txt");
+    run_git(&up_b, &["add", "."]);
+    run_git(&up_b, &["commit", "-m", "dev branch"]);
+    let rev_b_dev = head_commit_hex(&up_b)
+        .expect("reads dev head")
+        .expect("dev head exists");
+
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    let up_a_str = up_a.display().to_string();
+    let up_b_str = up_b.display().to_string();
+    let manifest = [
+        "schema: 1".to_owned(),
+        "catalog:".to_owned(),
+        "  dir: repos".to_owned(),
+        "  checkout: clone".to_owned(),
+        "hooks:".to_owned(),
+        "  post_clone:".to_owned(),
+        r#"    - "true""#.to_owned(),
+        "  post_sync:".to_owned(),
+        r#"    - "true""#.to_owned(),
+        "repos:".to_owned(),
+        "  bare_a:".to_owned(),
+        format!("    upstream: {up_a_str}"),
+        "    checkout: bare".to_owned(),
+        "  branch_b:".to_owned(),
+        format!("    upstream: {up_b_str}"),
+        "    pin: dev".to_owned(),
+        "  detached_a:".to_owned(),
+        format!("    upstream: {up_a_str}"),
+        format!("    pin: {rev_a}"),
+    ]
+    .join("\n");
+    let catalog_path = ws.join("catalog.yaml");
+    fs::write(&catalog_path, manifest).expect("writes catalog");
+
+    let missing_up = dir.path().join("gone-upstream");
+    let missing_str = missing_up.display().to_string();
+    let probe_manifest = [
+        "schema: 1".to_owned(),
+        "catalog:".to_owned(),
+        "  dir: repos".to_owned(),
+        "  checkout: clone".to_owned(),
+        "repos:".to_owned(),
+        "  branch_b:".to_owned(),
+        format!("    upstream: {up_b_str}"),
+        "  cached_broken:".to_owned(),
+        format!("    upstream: {missing_str}"),
+        "    path: repos/branch_b".to_owned(),
+        "  uncached_broken:".to_owned(),
+        format!("    upstream: {missing_str}"),
+        "    path: repos/missing".to_owned(),
+    ]
+    .join("\n");
+    let probe_path = ws.join("probe.yaml");
+    fs::write(&probe_path, probe_manifest).expect("writes probe catalog");
+
+    SyncProbeFixture {
+        dir,
+        ws,
+        catalog_path,
+        probe_path,
+        up_b,
+        missing_up,
+        rev_a,
+        rev_b_dev,
+    }
 }

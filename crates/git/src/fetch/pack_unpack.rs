@@ -1,11 +1,11 @@
-//! Pure-Rust Git packfile v2 decoder and delta resolver for `gix`.
+//! Git pack v2 reader for `gix`.
 
 use std::collections::BTreeMap;
 
 use ctl_git::gix::{
     self, ObjectId,
     hash::{self, Kind as HashKind},
-    objs::{Kind as ObjKind, Write as _},
+    objs::{Kind as ObjKind, Write as _, compute_hash},
 };
 use flate2::{Decompress, FlushDecompress, Status as InflateStatus};
 
@@ -34,9 +34,10 @@ struct PackDecoder<'a> {
     content_end: usize,
     pos: usize,
     by_offset: BTreeMap<usize, ObjectId>,
+    staged: BTreeMap<ObjectId, DecodedObject>,
 }
 
-/// Unpacks a verified Git packfile v2 buffer into `repo`'s object store.
+/// Unpacks a Git pack v2 into `repo`.
 pub(super) fn unpack_pack_into_repo(
     repo: &gix::Repository,
     pack: &[u8],
@@ -51,24 +52,46 @@ pub(super) fn unpack_pack_into_repo(
         content_end: pack.len().saturating_sub(SHA1_LEN),
         pos: PACK_HEADER_LEN,
         by_offset: BTreeMap::new(),
+        staged: BTreeMap::new(),
     };
-    let mut written = 0_usize;
 
     for _ in 0..object_count {
         let entry_offset = decoder.pos;
         let (obj_type, expected_len) =
             read_entry_header(decoder.pack, decoder.content_end, &mut decoder.pos)?;
         let entry = decoder.decode_entry(entry_offset, obj_type, expected_len)?;
-        let oid = decoder
-            .repo
-            .objects
-            .write_buf(entry.category, &entry.payload)
-            .map_err(|err| GitError::Object {
+        let oid = compute_hash(HashKind::Sha1, entry.category, &entry.payload).map_err(|err| {
+            GitError::Object {
                 oid: format!("pack@{entry_offset}"),
-                reason: format!("write unpacked object: {err}"),
-            })?;
+                reason: format!("hash unpacked object: {err}"),
+            }
+        })?;
         decoder.by_offset.insert(entry_offset, oid);
-        written += 1;
+        decoder.staged.insert(oid, entry);
+    }
+
+    flush_staged_objects(repo, &decoder.staged)
+}
+
+fn flush_staged_objects(
+    repo: &gix::Repository,
+    staged: &BTreeMap<ObjectId, DecodedObject>,
+) -> Result<usize, GitError> {
+    let mut written = 0_usize;
+    for target_kind in [ObjKind::Blob, ObjKind::Tree, ObjKind::Commit, ObjKind::Tag] {
+        for (&oid, entry) in staged {
+            if entry.category != target_kind {
+                continue;
+            }
+            let _ = repo
+                .objects
+                .write_buf(entry.category, &entry.payload)
+                .map_err(|err| GitError::Object {
+                    oid: oid.to_string(),
+                    reason: format!("write unpacked object: {err}"),
+                })?;
+            written += 1;
+        }
     }
     Ok(written)
 }
@@ -81,22 +104,17 @@ impl PackDecoder<'_> {
         expected_len: usize,
     ) -> Result<DecodedObject, GitError> {
         match obj_type {
-            OBJ_COMMIT => Ok(DecodedObject {
-                category: ObjKind::Commit,
-                payload: inflate_entry(self.pack, self.content_end, &mut self.pos, expected_len)?,
-            }),
-            OBJ_TREE => Ok(DecodedObject {
-                category: ObjKind::Tree,
-                payload: inflate_entry(self.pack, self.content_end, &mut self.pos, expected_len)?,
-            }),
-            OBJ_BLOB => Ok(DecodedObject {
-                category: ObjKind::Blob,
-                payload: inflate_entry(self.pack, self.content_end, &mut self.pos, expected_len)?,
-            }),
-            OBJ_TAG => Ok(DecodedObject {
-                category: ObjKind::Tag,
-                payload: inflate_entry(self.pack, self.content_end, &mut self.pos, expected_len)?,
-            }),
+            OBJ_COMMIT | OBJ_TREE | OBJ_BLOB | OBJ_TAG => {
+                let category = match obj_type {
+                    OBJ_COMMIT => ObjKind::Commit,
+                    OBJ_TREE => ObjKind::Tree,
+                    OBJ_BLOB => ObjKind::Blob,
+                    _ => ObjKind::Tag,
+                };
+                let payload =
+                    inflate_entry(self.pack, self.content_end, &mut self.pos, expected_len)?;
+                Ok(DecodedObject { category, payload })
+            }
             OBJ_OFS_DELTA => self.decode_ofs_delta(entry_offset, expected_len),
             OBJ_REF_DELTA => self.decode_ref_delta(expected_len),
             other => Err(GitError::Protocol {
@@ -150,6 +168,9 @@ impl PackDecoder<'_> {
     }
 
     fn load_base_object(&self, base_oid: ObjectId) -> Result<(ObjKind, Vec<u8>), GitError> {
+        if let Some(staged) = self.staged.get(&base_oid) {
+            return Ok((staged.category, staged.payload.clone()));
+        }
         let obj = self
             .repo
             .find_object(base_oid)
