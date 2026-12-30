@@ -11,8 +11,6 @@ allowed-tools: Bash(soro:*)
 
 # soro
 
-Sync Git workspaces, private mirrors, tasks, hooks, and background refresh caches from a declarative catalog file and lockfile.
-
 ## Live guide
 
 Run `soro skill` directly without piping to load the current CLI guide.
