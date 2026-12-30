@@ -300,3 +300,12 @@ pub(crate) fn stage_unreachable_ssh_catalog() -> (TempDir, PathBuf, String) {
     fs::write(&catalog_path, manifest).expect("writes ssh catalog");
     (dir, catalog_path, upstream)
 }
+
+#[cfg(all(feature = "git", feature = "forge", feature = "tasks"))]
+#[expect(clippy::expect_used, reason = "integration test helper")]
+pub(crate) fn stage_mirror_catalog(yaml_lines: &[&str]) -> (TempDir, PathBuf) {
+    let dir = temp_workspace();
+    let catalog_path = dir.path().join("catalog.yaml");
+    fs::write(&catalog_path, yaml_lines.join("\n")).expect("writes mirror catalog");
+    (dir, catalog_path)
+}

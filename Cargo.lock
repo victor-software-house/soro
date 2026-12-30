@@ -3175,6 +3175,7 @@ version = "0.0.2"
 dependencies = [
  "bok",
  "ctl-forge",
+ "cynic",
  "reqwest",
  "rstest",
  "serde",
@@ -3210,6 +3211,7 @@ version = "0.0.2"
 dependencies = [
  "bok",
  "ctl-fixture",
+ "flate2",
  "insta",
  "rstest",
  "rustix",
@@ -3222,6 +3224,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.27",
  "tokio",
+ "wiremock",
 ]
 
 [[package]]

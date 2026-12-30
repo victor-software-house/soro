@@ -8,17 +8,20 @@ use std::{
 
 use anyhow::Result;
 use soro_sdk::{
-    CatalogFinding, EnvPolicy, FindingSeverity, InitMode, InitRequest, InitSummary, LockWriteMode,
-    RunOptions, SdkError, SyncRequest, SyncSummary, block_on, check_fork_lag,
+    CatalogFinding, CatalogSyncSummary, EnvPolicy, FindingSeverity, InitMode, InitRequest,
+    InitSummary, LockWriteMode, MirrorSyncOptions, RunOptions, SdkError, block_on, check_fork_lag,
     check_pre_push_freshness_with_cached, check_workspace_integrity,
-    core::{DaemonConfig, LockRefsMode, ResolvedCatalog, discover_catalog, load_catalog},
+    core::{
+        DaemonConfig, LockRefsMode, ReconcileMode, ResolvedCatalog, discover_catalog, load_catalog,
+    },
     daemon::{
         DaemonClient, DaemonServerConfig, ServiceSpec, install_service,
         protocol as daemon_protocol, render_launchd_plist, render_systemd_units, soro_service,
         uninstall_service,
     },
-    exec_command, init_catalog, inspect_status, lock_catalog, lockfile_path,
-    probe_live_branch_tips, read_lockfile, run_task, select_repos, serve_daemon, sync_catalog,
+    exec_command, has_github_token_env, init_catalog, inspect_status, lock_catalog,
+    lock_catalog_live, lockfile_path, probe_live_branch_tips, read_lockfile, run_task,
+    select_repos, serve_daemon, sync_catalog_with_mirrors,
 };
 
 use crate::{
@@ -182,22 +185,35 @@ fn run_status(catalog: &ResolvedCatalog, args: &StatusArgs) -> Result<StatusRepo
 fn run_lock(catalog: &ResolvedCatalog, args: &LockArgs) -> Result<LockReport> {
     let refs_mode: Option<LockRefsMode> = args.refs.map(Into::into);
     let write_mode = if args.check { LockWriteMode::CheckOnly } else { LockWriteMode::Write };
-    let summary = lock_catalog(catalog, refs_mode, write_mode)
-        .map_err(|err| CliDiagnostic::from(err).into_anyhow())?;
+    let summary = if has_github_token_env() {
+        let options = MirrorSyncOptions::default();
+        block_on(lock_catalog_live(catalog, refs_mode, write_mode, &options))
+            .map_err(|err| CliDiagnostic::from(err).into_anyhow())?
+            .map_err(|err| CliDiagnostic::from(err).into_anyhow())?
+    } else {
+        lock_catalog(catalog, refs_mode, write_mode)
+            .map_err(|err| CliDiagnostic::from(err).into_anyhow())?
+    };
     Ok(LockReport {
         check: args.check,
         summary,
     })
 }
 
-fn run_sync(catalog: &ResolvedCatalog, args: &SyncArgs) -> Result<SyncSummary> {
-    let request = SyncRequest {
-        filter: args.filter.as_repo_filter(),
-        dry_run: args.dry_run,
-        locked: args.locked,
-        run_hooks: !args.no_hooks,
+fn run_sync(catalog: &ResolvedCatalog, args: &SyncArgs) -> Result<CatalogSyncSummary> {
+    let reconcile = if args.reconcile {
+        ReconcileMode::ForceReconcile
+    } else {
+        ReconcileMode::SkipProvisioned
     };
-    block_on(sync_catalog(catalog, &request))
+    let mut options = MirrorSyncOptions::builder()
+        .filter(args.filter.as_repo_filter())
+        .reconcile(reconcile)
+        .build();
+    options.dry_run = args.dry_run;
+    options.locked = args.locked;
+    options.run_hooks = !args.no_hooks;
+    block_on(sync_catalog_with_mirrors(catalog, &options))
         .map_err(|err| CliDiagnostic::from(err).into_anyhow())?
         .map_err(|err| CliDiagnostic::from(err).into_anyhow())
 }

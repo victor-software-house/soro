@@ -3,24 +3,8 @@ schema_version: 6
 prefix: SORO
 style:
   timezone: "-03:00"
-active: SORO-001
+active: SORO-003
 queue:
-  - id: SORO-001
-    title: Wire end-to-end mirror sync pipeline into soro-sdk and CLI
-    scope: crates/sdk, crates/forge, crates/cli
-    outcome: >-
-      Running soro sync and soro lock executes full additive mirror sync via
-      soro-core::plan, soro-git, and soro-forge with zero unlinked transport or forge code.
-    blocked_by: []
-    acceptance:
-      - soro sync and soro lock invoke soro_core::plan::plan_repo_sync, soro_forge (probe_github_batch, provision_mirror, audit_mirror_rulesets, sync_release), and soro_git::push so upstream probing, mirror provisioning, additive ref pushes, divergence archiving, and release copying run end to end.
-      - Mirror creation disables Actions before the first push, patches only managed custom properties without clearing unrelated org properties, audits rulesets, exits non-zero on diverged branches or moved tags after archiving under diverged/, and persists repo_id plus ref state to catalog.lock.
-      - soro sync --reconcile re-applies mirror provisioning and ruleset checks on already provisioned mirrors, while default sync skips write API calls when catalog.lock matches.
-    notes:
-      - 2026-12-30 03:35, P0 audit finding, soro_forge, soro_git::push, and soro_core::plan::plan_repo_sync have zero callers in crates/sdk/src and crates/cli/src (crates/sdk/src/lib.rs only re-exports soro_forge).
-      - 2026-12-30 03:35, sync_catalog and lock_catalog currently operate only on local checkouts and copy prior lockfile mirror metadata forward without live probing or mirror writes.
-      - 2026-12-30 03:35, soro-forge::provision::patch_custom_properties writes value=None for existing org properties absent from mirror.custom_properties, which would clear unrelated org properties unless scoped to managed keys.
-
   - id: SORO-003
     title: >-
       Wire soro-daemon warm cache into CLI and implement refresh_secs background
@@ -30,8 +14,7 @@ queue:
       The background unixd daemon actively warms upstream ref tips on refresh_secs
       intervals for registered catalogs and accelerates soro status, check, and sync over
       the Unix socket.
-    blocked_by:
-      - SORO-001
+    blocked_by: []
     acceptance:
       - BoundDaemon::serve runs an event-driven refresh worker governed by DaemonConfig.refresh_secs with bounded concurrency and zero idle CPU spin when disabled or when no catalogs are registered.
       - soro status, soro check, and soro sync consult a running daemon via GetWarmEntry and PrePushCheck when available, populate cache entries via PutWarmEntry after live probes, and fall back cleanly when no daemon socket is present.
@@ -45,8 +28,7 @@ queue:
     outcome: >-
       Catalogs mixing GitHub HTTPS, GitLab HTTPS and wiki URLs, and SCP-style SSH
       remotes sync and rate-limit per host cleanly.
-    blocked_by:
-      - SORO-001
+    blocked_by: []
     acceptance:
       - upstream_host extracts the host from both scheme URLs and SCP-style git@host:owner/repo.git URLs so per-host concurrency caps apply to SSH remotes.
       - Mirror sync probes non-GitHub HTTPS remotes including GitLab repositories and .wiki.git repositories via Smart HTTP info/refs without failing on GitHub-only GraphQL queries.
@@ -62,8 +44,7 @@ queue:
     outcome: >-
       Submodule checkouts bind to their configured private mirror URL, keep parent
       gitlinks synchronized, and honor frozen or upstream-deleted mirror states.
-    blocked_by:
-      - SORO-001
+    blocked_by: []
     acceptance:
       - When a submodule entry configures a private mirror, .gitmodules and the local submodule origin point at the mirror URL rather than upstream, and explicit per-repo mirror URL and release slug overrides are supported.
       - soro sync updates parent repository submodule gitlink entries safely without touching dirty worktrees.
@@ -98,19 +79,6 @@ queue:
     notes:
       - 2026-12-30 03:35, Audit verified forkctl emits repository, manifest, current_branch, downstream, upstream, base, patches, and check fields rather than top-level behind and ahead integers.
 
-  - id: SORO-008
-    title: Replace hand-built GraphQL strings in soro-forge with compile-time cynic queries
-    scope: crates/forge
-    outcome: >-
-      GitHub GraphQL repo probing in soro-forge is statically typed and
-      schema-checked through ctl-forge cynic instead of string formatting.
-    blocked_by: []
-    acceptance:
-      - crates/forge/src/github_probe/wire.rs uses ctl-forge cynic typed query structs with zero hand-assembled GraphQL query strings.
-      - Existing wiremock probe tests covering batching, rename detection, deletion detection, and partial errors pass with identical behavior.
-    notes:
-      - 2026-12-30 03:35, P1 audit finding, crates/forge/src/github_probe/wire.rs currently builds raw GraphQL query strings manually.
-
   - id: SORO-009
     title: Wire pre_commit and pre_push lifecycle hooks into CLI commands
     scope: crates/sdk, crates/cli
@@ -118,7 +86,6 @@ queue:
       Catalogs declaring hooks.pre_commit and hooks.pre_push can execute them
       directly from soro and Git hook integrations.
     blocked_by:
-      - SORO-001
       - SORO-003
     acceptance:
       - soro exposes a CLI command (such as soro hook run pre-commit|pre-push or check --pre-push) that executes HooksConfig.pre_commit and HooksConfig.pre_push alongside pre-push mirror freshness checks.
@@ -148,7 +115,6 @@ queue:
       Every workspace crate passes lint:patterns with zero warnings, stays under the
       500-line soft file limit, and follows the declarative Rust rubric.
     blocked_by:
-      - SORO-001
       - SORO-006
     acceptance:
       - mise run lint:patterns reports zero warnings across the workspace, migrating crates/cli/src/presentation.rs to ctl-core doc! and text! macros and removing no-manual-field-projection-warn, no-early-return-ladder-warn, and no-long-if-else-chain diagnostics.
@@ -167,13 +133,11 @@ queue:
       packslip across macOS arm64 and Linux hosts, and soro skill provides standalone guidance
       ready for workspace and mirror cutover.
     blocked_by:
-      - SORO-001
       - SORO-003
       - SORO-004
       - SORO-005
       - SORO-006
       - SORO-007
-      - SORO-008
       - SORO-009
       - SORO-010
       - SORO-011
@@ -184,6 +148,34 @@ queue:
     notes:
       - 2026-12-30 03:35, Final pre-cutover readiness gate before global tool installation and migrating live workspace and mirror repositories.
 archive:
+  - id: SORO-001
+    title: Wire end-to-end mirror sync pipeline into soro-sdk and CLI
+    scope: crates/sdk, crates/forge, crates/cli
+    outcome: >-
+      Running soro sync and soro lock executes full additive mirror sync via
+      soro-core::plan, soro-git, and soro-forge with zero unlinked transport or forge code.
+    notes:
+      - 2026-12-30 03:35, P0 audit finding, soro_forge, soro_git::push, and soro_core::plan::plan_repo_sync have zero callers in crates/sdk/src and crates/cli/src (crates/sdk/src/lib.rs only re-exports soro_forge).
+      - 2026-12-30 03:35, sync_catalog and lock_catalog currently operate only on local checkouts and copy prior lockfile mirror metadata forward without live probing or mirror writes.
+      - 2026-12-30 03:35, soro-forge::provision::patch_custom_properties writes value=None for existing org properties absent from mirror.custom_properties, which would clear unrelated org properties unless scoped to managed keys.
+    completed: 2026-12-30T10:23:18
+    evidence:
+      - Wired end-to-end mirror sync (sync_mirrors, sync_catalog_with_mirrors, lock_catalog_live) across crates/sdk/src/ops/mirror*, managed-key custom-property patching and release fetch in soro-forge, --reconcile in CLI, and wiremock integration tests
+    disposition: completed
+
+  - id: SORO-008
+    title: Replace hand-built GraphQL strings in soro-forge with compile-time cynic queries
+    scope: crates/forge
+    outcome: >-
+      GitHub GraphQL repo probing in soro-forge is statically typed and
+      schema-checked through ctl-forge cynic instead of string formatting.
+    notes:
+      - 2026-12-30 03:35, P1 audit finding, crates/forge/src/github_probe/wire.rs currently builds raw GraphQL query strings manually.
+    completed: 2026-12-30T10:23:18
+    evidence:
+      - Replaced hand-built GraphQL strings in crates/forge/src/github_probe/wire/ with compile-time cynic QueryFragment types bound to ctl_forge::github::graphql::schema and crates/forge/graphql/github-probe.graphql
+    disposition: completed
+
   - id: SORO-002
     title: >-
       Replace external git subprocess shellouts in soro-sdk sync with pure-Rust

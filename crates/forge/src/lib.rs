@@ -25,10 +25,11 @@ pub use crate::error::ForgeError;
 pub use crate::{
     github_probe::{DEFAULT_PROBE_CHUNK_SIZE, GitHubProbeTarget, probe_github_batch},
     provision::{
-        MirrorSetupRequest, ProvisionOutcome, RulesetAudit, audit_mirror_rulesets, provision_mirror,
+        MirrorSettingsSnapshot, MirrorSetupRequest, ProvisionOutcome, RulesetAudit,
+        audit_mirror_rulesets, inspect_mirror_settings, provision_mirror,
     },
     releases::{
-        DEFAULT_MAX_ASSET_BYTES, ReleaseMakeLatest, ReleaseSyncOutcome, ReleaseSyncRequest,
-        SourceReleaseAsset, sync_release,
+        DEFAULT_MAX_ASSET_BYTES, FetchedRelease, ReleaseMakeLatest, ReleaseSyncOutcome,
+        ReleaseSyncRequest, SourceReleaseAsset, fetch_release_by_tag, sync_release,
     },
 };

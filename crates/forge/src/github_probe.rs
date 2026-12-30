@@ -15,14 +15,15 @@ use soro_core::{GlobMatcher, UpstreamProbe};
 use crate::{
     error::ForgeError,
     github_probe::wire::{
-        GraphQlAssetConnection, GraphQlAssetPageEnvelope, GraphQlBatchEnvelope, GraphQlErrorEntry,
-        GraphQlRefConnection, GraphQlRefPageEnvelope, GraphQlRepoNode, RepoByIdResponse,
-        build_batch_query, build_refs_page_query, build_release_assets_page_query,
+        GraphQlErrorEntry, GraphQlErrorEnvelope, RefConnectionFragment,
+        ReleaseAssetConnectionFragment, RepoByIdResponse, RepoFragment, decode_assets_page,
+        decode_batch_nodes, decode_refs_page, next_batch_slot_len, serialize_batch_operation,
+        serialize_refs_page_operation, serialize_release_assets_page_operation,
     },
 };
 
 /// Default count of repos checked in one GraphQL batch call.
-pub const DEFAULT_PROBE_CHUNK_SIZE: usize = 20;
+pub const DEFAULT_PROBE_CHUNK_SIZE: usize = 10;
 
 const MAX_REF_PAGES: usize = 200;
 
@@ -63,10 +64,17 @@ pub async fn probe_github_batch(
     targets: &[GitHubProbeTarget],
     chunk_size: usize,
 ) -> Result<BTreeMap<String, UpstreamProbe>, ForgeError> {
-    let chunk_len = chunk_size.clamp(1, 50);
+    let max_chunk = chunk_size.clamp(1, 10);
     let mut results = BTreeMap::new();
+    let mut offset = 0_usize;
 
-    for chunk in targets.chunks(chunk_len) {
+    while offset < targets.len() {
+        let remaining = targets.len() - offset;
+        let step = next_batch_slot_len(remaining.min(max_chunk));
+        let Some(chunk) = targets.get(offset..offset + step) else {
+            break;
+        };
+        offset += step;
         let mut data = execute_chunk(client, chunk).await?;
         for (idx, target) in chunk.iter().enumerate() {
             let alias = format!("r{idx}");
@@ -87,38 +95,23 @@ pub async fn probe_github_batch(
 async fn execute_chunk(
     client: &GitHubClient,
     chunk: &[GitHubProbeTarget],
-) -> Result<BTreeMap<String, Option<GraphQlRepoNode>>, ForgeError> {
-    let query = build_batch_query(chunk)?;
-    let bytes = send_graphql_query(client, "probe_github_batch", &query).await?;
-    let envelope: GraphQlBatchEnvelope = serde_json::from_slice(&bytes).map_err(|err| {
-        ForgeError::GitHub(GitHubError::Decode {
-            operation: "probe_github_batch",
-            message: err.to_string(),
-        })
-    })?;
-
-    check_graphql_errors("probe_github_batch", &envelope.errors)?;
-
-    let Some(repos) = envelope.repos else {
-        return Err(ForgeError::GitHub(GitHubError::Decode {
-            operation: "probe_github_batch",
-            message: "GraphQL response omitted `data` object".to_owned(),
-        }));
-    };
-    Ok(repos)
+) -> Result<BTreeMap<String, Option<RepoFragment>>, ForgeError> {
+    let payload = serialize_batch_operation(chunk)?;
+    let bytes = send_graphql_body(client, "probe_github_batch", payload).await?;
+    check_raw_graphql_errors("probe_github_batch", &bytes)?;
+    decode_batch_nodes(&bytes)
 }
 
-async fn send_graphql_query(
+async fn send_graphql_body(
     client: &GitHubClient,
     operation: &'static str,
-    query: &str,
+    payload: Vec<u8>,
 ) -> Result<Vec<u8>, ForgeError> {
-    let payload = serde_json::json!({ "query": query });
     let response = client
         .http_client()
         .post(client.graphql_url())
         .header(CONTENT_TYPE, "application/json")
-        .json(&payload)
+        .body(payload)
         .send()
         .await
         .map_err(|source| {
@@ -128,6 +121,16 @@ async fn send_graphql_query(
             })
         })?;
     Ok(client.read_response_bytes(operation, response).await?)
+}
+
+fn check_raw_graphql_errors(operation: &'static str, bytes: &[u8]) -> Result<(), ForgeError> {
+    let envelope: GraphQlErrorEnvelope = serde_json::from_slice(bytes).map_err(|err| {
+        ForgeError::GitHub(GitHubError::Decode {
+            operation,
+            message: err.to_string(),
+        })
+    })?;
+    check_graphql_errors(operation, &envelope.errors)
 }
 
 fn check_graphql_errors(
@@ -159,7 +162,7 @@ fn check_graphql_errors(
 async fn resolve_target_probe(
     client: &GitHubClient,
     target: &GitHubProbeTarget,
-    node: Option<GraphQlRepoNode>,
+    node: Option<RepoFragment>,
 ) -> Result<UpstreamProbe, ForgeError> {
     let fallback_url = format!(
         "https://{}/{}/{}.git",
@@ -213,7 +216,7 @@ async fn follow_id_or_deleted(
 
 async fn paginate_repo_refs(
     client: &GitHubClient,
-    node: &mut GraphQlRepoNode,
+    node: &mut RepoFragment,
 ) -> Result<(), ForgeError> {
     let Some((owner, repo)) = node.name_with_owner.split_once('/') else {
         return Err(ForgeError::InvalidSlug {
@@ -228,11 +231,16 @@ async fn paginate_repo_refs(
     if let Some(conn) = node.tags.as_mut() {
         paginate_connection(client, &owner, &repo, "refs/tags/", conn).await?;
     }
-    if let Some(releases) = node.releases.as_mut() {
-        for rel in releases.nodes.iter_mut().flatten() {
-            if let Some(assets) = rel.release_assets.as_mut() {
-                paginate_release_assets(client, &owner, &repo, &rel.tag_name, assets).await?;
-            }
+    if let Some(releases) = node.releases.nodes.as_mut() {
+        for rel in releases.iter_mut().flatten() {
+            paginate_release_assets(
+                client,
+                &owner,
+                &repo,
+                &rel.tag_name,
+                &mut rel.release_assets,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -243,11 +251,11 @@ async fn paginate_connection(
     owner: &str,
     repo: &str,
     ref_prefix: &str,
-    conn: &mut GraphQlRefConnection,
+    conn: &mut RefConnectionFragment,
 ) -> Result<(), ForgeError> {
     let mut pages = 0_usize;
-    while let Some(page) = conn.cursor_page.as_ref().filter(|page| page.has_next_page) {
-        let Some(cursor) = page.end_cursor.as_deref() else {
+    while conn.cursor_page.has_next_page {
+        let Some(cursor) = conn.cursor_page.end_cursor.as_deref() else {
             return Err(ForgeError::GitHub(GitHubError::Decode {
                 operation: "probe_github_refs_page",
                 message: format!(
@@ -257,8 +265,7 @@ async fn paginate_connection(
         };
         pages += 1;
         let next_conn = fetch_next_ref_page(client, owner, repo, ref_prefix, cursor, pages).await?;
-        conn.nodes.extend(next_conn.nodes);
-        conn.cursor_page = next_conn.cursor_page;
+        conn.append(next_conn);
     }
     Ok(())
 }
@@ -268,11 +275,11 @@ async fn paginate_release_assets(
     owner: &str,
     repo: &str,
     tag_name: &str,
-    conn: &mut GraphQlAssetConnection,
+    conn: &mut ReleaseAssetConnectionFragment,
 ) -> Result<(), ForgeError> {
     let mut pages = 0_usize;
-    while let Some(page) = conn.cursor_page.as_ref().filter(|page| page.has_next_page) {
-        let Some(cursor) = page.end_cursor.as_deref() else {
+    while conn.cursor_page.has_next_page {
+        let Some(cursor) = conn.cursor_page.end_cursor.as_deref() else {
             return Err(ForgeError::GitHub(GitHubError::Decode {
                 operation: "probe_github_release_assets_page",
                 message: format!(
@@ -283,8 +290,7 @@ async fn paginate_release_assets(
         pages += 1;
         let next_conn =
             fetch_next_assets_page(client, owner, repo, tag_name, cursor, pages).await?;
-        conn.nodes.extend(next_conn.nodes);
-        conn.cursor_page = next_conn.cursor_page;
+        conn.append(next_conn);
     }
     Ok(())
 }
@@ -296,7 +302,7 @@ async fn fetch_next_assets_page(
     tag_name: &str,
     cursor: &str,
     page_number: usize,
-) -> Result<GraphQlAssetConnection, ForgeError> {
+) -> Result<ReleaseAssetConnectionFragment, ForgeError> {
     if page_number > MAX_REF_PAGES {
         return Err(ForgeError::GitHub(GitHubError::Decode {
             operation: "probe_github_release_assets_page",
@@ -305,28 +311,17 @@ async fn fetch_next_assets_page(
             ),
         }));
     }
-    let query = build_release_assets_page_query(owner, repo, tag_name, cursor)?;
-    let bytes = send_graphql_query(client, "probe_github_release_assets_page", &query).await?;
-    let envelope: GraphQlAssetPageEnvelope = serde_json::from_slice(&bytes).map_err(|err| {
+    let payload = serialize_release_assets_page_operation(owner, repo, tag_name, cursor)?;
+    let bytes = send_graphql_body(client, "probe_github_release_assets_page", payload).await?;
+    check_raw_graphql_errors("probe_github_release_assets_page", &bytes)?;
+    decode_assets_page(&bytes)?.ok_or_else(|| {
         ForgeError::GitHub(GitHubError::Decode {
             operation: "probe_github_release_assets_page",
-            message: err.to_string(),
+            message: format!(
+                "asset pagination for `{owner}/{repo}` `{tag_name}` omitted `releaseAssets`"
+            ),
         })
-    })?;
-    check_graphql_errors("probe_github_release_assets_page", &envelope.errors)?;
-    envelope
-        .payload
-        .and_then(|payload| payload.repository)
-        .and_then(|repo_node| repo_node.release)
-        .and_then(|rel| rel.release_assets)
-        .ok_or_else(|| {
-            ForgeError::GitHub(GitHubError::Decode {
-                operation: "probe_github_release_assets_page",
-                message: format!(
-                    "asset pagination for `{owner}/{repo}` `{tag_name}` omitted `releaseAssets`"
-                ),
-            })
-        })
+    })
 }
 
 async fn fetch_next_ref_page(
@@ -336,7 +331,7 @@ async fn fetch_next_ref_page(
     ref_prefix: &str,
     cursor: &str,
     page_number: usize,
-) -> Result<GraphQlRefConnection, ForgeError> {
+) -> Result<RefConnectionFragment, ForgeError> {
     if page_number > MAX_REF_PAGES {
         return Err(ForgeError::GitHub(GitHubError::Decode {
             operation: "probe_github_refs_page",
@@ -345,25 +340,15 @@ async fn fetch_next_ref_page(
             ),
         }));
     }
-    let query = build_refs_page_query(owner, repo, ref_prefix, cursor)?;
-    let bytes = send_graphql_query(client, "probe_github_refs_page", &query).await?;
-    let envelope: GraphQlRefPageEnvelope = serde_json::from_slice(&bytes).map_err(|err| {
+    let payload = serialize_refs_page_operation(owner, repo, ref_prefix, cursor)?;
+    let bytes = send_graphql_body(client, "probe_github_refs_page", payload).await?;
+    check_raw_graphql_errors("probe_github_refs_page", &bytes)?;
+    decode_refs_page(&bytes)?.ok_or_else(|| {
         ForgeError::GitHub(GitHubError::Decode {
             operation: "probe_github_refs_page",
-            message: err.to_string(),
+            message: format!("ref pagination for `{owner}/{repo}` omitted `refs`"),
         })
-    })?;
-    check_graphql_errors("probe_github_refs_page", &envelope.errors)?;
-    envelope
-        .payload
-        .and_then(|payload| payload.repository)
-        .and_then(|repo_node| repo_node.refs)
-        .ok_or_else(|| {
-            ForgeError::GitHub(GitHubError::Decode {
-                operation: "probe_github_refs_page",
-                message: format!("ref pagination for `{owner}/{repo}` omitted `refs`"),
-            })
-        })
+    })
 }
 
 async fn lookup_repo_by_id(
@@ -407,7 +392,7 @@ async fn lookup_repo_by_id(
 fn build_found_probe(
     client: &GitHubClient,
     target: &GitHubProbeTarget,
-    node: &GraphQlRepoNode,
+    node: &RepoFragment,
 ) -> Result<UpstreamProbe, ForgeError> {
     let default_branch = node
         .default_branch_ref
@@ -419,41 +404,47 @@ fn build_found_probe(
 
     let mut all_branches = BTreeSet::new();
     let mut branches = BTreeMap::new();
-    if let Some(conn) = node.branches.as_ref() {
-        for item in conn.nodes.iter().flatten() {
+    if let Some(conn) = node.branches.as_ref()
+        && let Some(nodes) = conn.nodes.as_ref()
+    {
+        for item in nodes.iter().flatten() {
             all_branches.insert(item.name.clone());
             if branch_matcher.is_match(&item.name)
                 && let Some(target_ref) = item.target.as_ref()
             {
-                branches.insert(item.name.clone(), target_ref.oid.clone());
+                branches.insert(item.name.clone(), target_ref.oid.0.clone());
             }
         }
     }
 
     let mut all_tags = BTreeSet::new();
     let mut tags = BTreeMap::new();
-    if let Some(conn) = node.tags.as_ref() {
-        for item in conn.nodes.iter().flatten() {
+    if let Some(conn) = node.tags.as_ref()
+        && let Some(nodes) = conn.nodes.as_ref()
+    {
+        for item in nodes.iter().flatten() {
             all_tags.insert(item.name.clone());
             if tag_matcher.is_match(&item.name)
                 && let Some(target_ref) = item.target.as_ref()
             {
-                tags.insert(item.name.clone(), target_ref.oid.clone());
+                tags.insert(item.name.clone(), target_ref.oid.0.clone());
             }
         }
     }
 
     let mut releases = BTreeMap::new();
-    if let Some(conn) = node.releases.as_ref() {
-        for rel in conn.nodes.iter().flatten() {
-            let assets: BTreeSet<String> = rel.release_assets.as_ref().map_or_default(|list| {
-                list.nodes
-                    .iter()
-                    .flatten()
-                    .filter(|asset| asset_matcher.is_match(&asset.name))
-                    .map(|asset| asset.name.clone())
-                    .collect()
-            });
+    if target.release_limit > 0
+        && let Some(nodes) = node.releases.nodes.as_ref()
+    {
+        for rel in nodes.iter().flatten().take(target.release_limit) {
+            let assets: BTreeSet<String> =
+                rel.release_assets.nodes.as_ref().map_or_default(|list| {
+                    list.iter()
+                        .flatten()
+                        .filter(|asset| asset_matcher.is_match(&asset.name))
+                        .map(|asset| asset.name.clone())
+                        .collect()
+                });
             releases.insert(rel.tag_name.clone(), assets);
         }
     }
@@ -461,7 +452,7 @@ fn build_found_probe(
     let canonical_url = format!("https://{}/{}.git", client.host(), node.name_with_owner);
 
     Ok(UpstreamProbe::Found {
-        repo_id: node.database_id,
+        repo_id: node.repo_id(),
         canonical_url,
         default_branch,
         branches,

@@ -8,8 +8,8 @@ use ctl_core::{
 };
 use serde::Serialize;
 use soro_sdk::{
-    CatalogFinding, FindingSeverity, ForkLagReport, InitSummary, LockSummary, ProbeFailure,
-    RepoCommandReport, RepoStatusRow, SyncSummary, core::ResolvedRepo, daemon::DaemonStatus,
+    CatalogFinding, CatalogSyncSummary, FindingSeverity, ForkLagReport, InitSummary, LockSummary,
+    ProbeFailure, RepoCommandReport, RepoStatusRow, core::ResolvedRepo, daemon::DaemonStatus,
 };
 
 /// Unified command output rendered by `ctl-core`.
@@ -21,7 +21,7 @@ pub(crate) enum Report {
     Tree(TreeReport),
     Status(StatusReport),
     Lock(LockReport),
-    Sync(SyncSummary),
+    Sync(CatalogSyncSummary),
     Check(CheckReport),
     Task(TaskReport),
     DaemonStatus(DaemonStatus),
@@ -227,7 +227,8 @@ impl Present for LockReport {
     }
 }
 
-fn present_sync(summary: &SyncSummary) -> Document {
+fn present_sync(report: &CatalogSyncSummary) -> Document {
+    let summary = &report.checkout;
     let mut doc = Document::new().fields(
         Fields::new()
             .row("root", summary.root_dir.clone())
@@ -253,6 +254,27 @@ fn present_sync(summary: &SyncSummary) -> Document {
             ]);
         }
         doc = doc.table(table);
+    }
+    if !report.mirrors.is_empty() {
+        let mut mtable = Table::new([
+            Column::id("repo"),
+            Column::text("mirror"),
+            Column::text("status"),
+            Column::text("pushed"),
+            Column::text("archived"),
+            Column::text("releases"),
+        ]);
+        for mirror in &report.mirrors {
+            mtable = mtable.row([
+                mirror.repo_key.clone(),
+                mirror.mirror_repo.clone(),
+                mirror.status.as_str().to_owned(),
+                mirror.refs_pushed.to_string(),
+                mirror.refs_archived.to_string(),
+                mirror.releases_synced.to_string(),
+            ]);
+        }
+        doc = doc.heading("Mirrors").table(mtable);
     }
     doc
 }

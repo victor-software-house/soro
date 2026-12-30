@@ -1,15 +1,215 @@
-//! Wire DTOs and query builders for GitHub GraphQL batch probes.
+//! Typed `cynic` queries for GitHub probes and ref pages.
 
-use std::{collections::BTreeMap, fmt::Write as _};
+mod batch;
+mod pages;
 
-use serde::Deserialize;
+use ctl_forge::github::graphql::schema;
+use cynic::impl_scalar;
+use serde::{Deserialize, Serialize};
 
-use crate::{error::ForgeError, github_probe::GitHubProbeTarget};
+pub(super) use self::{
+    batch::{decode_batch_nodes, next_batch_slot_len, serialize_batch_operation},
+    pages::{
+        decode_assets_page, decode_refs_page, serialize_refs_page_operation,
+        serialize_release_assets_page_operation,
+    },
+};
+use crate::error::ForgeError;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct GitObjectID(pub(super) String);
+impl_scalar!(GitObjectID, schema::GitObjectID);
+
+#[derive(Debug, Clone, Copy, cynic::Enum)]
+#[cynic(
+    schema_path = "graphql/github-probe.graphql",
+    schema_module = "ctl_forge::github::graphql::schema",
+    graphql_type = "OrderDirection"
+)]
+pub(super) enum OrderDirection {
+    Desc,
+}
+
+#[derive(Debug, Clone, Copy, cynic::Enum)]
+#[cynic(
+    schema_path = "graphql/github-probe.graphql",
+    schema_module = "ctl_forge::github::graphql::schema",
+    graphql_type = "ReleaseOrderField"
+)]
+pub(super) enum ReleaseOrderField {
+    CreatedAt,
+}
+
+#[derive(Debug, Clone, cynic::InputObject)]
+#[cynic(
+    schema_path = "graphql/github-probe.graphql",
+    schema_module = "ctl_forge::github::graphql::schema",
+    graphql_type = "ReleaseOrder"
+)]
+pub(super) struct ReleaseOrder {
+    pub(super) direction: OrderDirection,
+    pub(super) field: ReleaseOrderField,
+}
+
+#[derive(Debug, Default, cynic::QueryFragment)]
+#[cynic(
+    schema_path = "graphql/github-probe.graphql",
+    schema_module = "ctl_forge::github::graphql::schema",
+    graphql_type = "PageInfo"
+)]
+pub(super) struct PageInfoFragment {
+    #[cynic(default)]
+    pub(super) has_next_page: bool,
+    #[cynic(default)]
+    pub(super) end_cursor: Option<String>,
+}
+
+#[derive(Debug, cynic::QueryFragment)]
+#[cynic(
+    schema_path = "graphql/github-probe.graphql",
+    schema_module = "ctl_forge::github::graphql::schema",
+    graphql_type = "GitObject"
+)]
+pub(super) struct GitObjectFragment {
+    pub(super) oid: GitObjectID,
+}
+
+#[derive(Debug, cynic::QueryFragment)]
+#[cynic(
+    schema_path = "graphql/github-probe.graphql",
+    schema_module = "ctl_forge::github::graphql::schema",
+    graphql_type = "Ref"
+)]
+pub(super) struct RefFragment {
+    pub(super) name: String,
+    #[cynic(default)]
+    pub(super) target: Option<GitObjectFragment>,
+}
+
+#[derive(Debug, cynic::QueryFragment)]
+#[cynic(
+    schema_path = "graphql/github-probe.graphql",
+    schema_module = "ctl_forge::github::graphql::schema",
+    graphql_type = "Ref"
+)]
+pub(super) struct BranchNameFragment {
+    pub(super) name: String,
+}
+
+#[derive(Debug, Default, cynic::QueryFragment)]
+#[cynic(
+    schema_path = "graphql/github-probe.graphql",
+    schema_module = "ctl_forge::github::graphql::schema",
+    graphql_type = "RefConnection"
+)]
+pub(super) struct RefConnectionFragment {
+    #[cynic(default)]
+    pub(super) nodes: Option<Vec<Option<RefFragment>>>,
+    #[cynic(rename = "pageInfo", default)]
+    pub(super) cursor_page: PageInfoFragment,
+}
+
+impl RefConnectionFragment {
+    pub(super) fn append(&mut self, next: Self) {
+        let incoming = next.nodes.unwrap_or_default();
+        self.nodes.get_or_insert_with(Vec::new).extend(incoming);
+        self.cursor_page = next.cursor_page;
+    }
+}
+
+#[derive(Debug, cynic::QueryFragment)]
+#[cynic(
+    schema_path = "graphql/github-probe.graphql",
+    schema_module = "ctl_forge::github::graphql::schema",
+    graphql_type = "ReleaseAsset"
+)]
+pub(super) struct ReleaseAssetFragment {
+    pub(super) name: String,
+}
+
+#[derive(Debug, Default, cynic::QueryFragment)]
+#[cynic(
+    schema_path = "graphql/github-probe.graphql",
+    schema_module = "ctl_forge::github::graphql::schema",
+    graphql_type = "ReleaseAssetConnection"
+)]
+pub(super) struct ReleaseAssetConnectionFragment {
+    #[cynic(default)]
+    pub(super) nodes: Option<Vec<Option<ReleaseAssetFragment>>>,
+    #[cynic(rename = "pageInfo", default)]
+    pub(super) cursor_page: PageInfoFragment,
+}
+
+impl ReleaseAssetConnectionFragment {
+    pub(super) fn append(&mut self, next: Self) {
+        let incoming = next.nodes.unwrap_or_default();
+        self.nodes.get_or_insert_with(Vec::new).extend(incoming);
+        self.cursor_page = next.cursor_page;
+    }
+}
+
+#[derive(Debug, cynic::QueryFragment)]
+#[cynic(
+    schema_path = "graphql/github-probe.graphql",
+    schema_module = "ctl_forge::github::graphql::schema",
+    graphql_type = "Release"
+)]
+pub(super) struct ReleaseFragment {
+    pub(super) tag_name: String,
+    #[arguments(first: 100)]
+    #[cynic(default)]
+    pub(super) release_assets: ReleaseAssetConnectionFragment,
+}
+
+#[derive(Debug, Default, cynic::QueryFragment)]
+#[cynic(
+    schema_path = "graphql/github-probe.graphql",
+    schema_module = "ctl_forge::github::graphql::schema",
+    graphql_type = "ReleaseConnection"
+)]
+pub(super) struct ReleaseConnectionFragment {
+    #[cynic(default)]
+    pub(super) nodes: Option<Vec<Option<ReleaseFragment>>>,
+}
+
+#[derive(Debug, cynic::QueryVariables)]
+pub(super) struct RepoArgs {
+    pub(super) rel_limit: i32,
+}
+
+#[derive(Debug, cynic::QueryFragment)]
+#[cynic(
+    schema_path = "graphql/github-probe.graphql",
+    schema_module = "ctl_forge::github::graphql::schema",
+    graphql_type = "Repository",
+    variables = "RepoArgs"
+)]
+pub(super) struct RepoFragment {
+    #[cynic(default)]
+    pub(super) database_id: Option<i32>,
+    pub(super) name_with_owner: String,
+    #[cynic(default)]
+    pub(super) default_branch_ref: Option<BranchNameFragment>,
+    #[cynic(rename = "refs", alias, default)]
+    #[arguments(refPrefix: "refs/heads/", first: 100)]
+    pub(super) branches: Option<RefConnectionFragment>,
+    #[cynic(rename = "refs", alias, default)]
+    #[arguments(refPrefix: "refs/tags/", first: 100)]
+    pub(super) tags: Option<RefConnectionFragment>,
+    #[arguments(first: $rel_limit, orderBy: { direction: DESC, field: CREATED_AT })]
+    #[cynic(default)]
+    pub(super) releases: ReleaseConnectionFragment,
+}
+
+impl RepoFragment {
+    pub(super) fn repo_id(&self) -> Option<u64> {
+        self.database_id.and_then(|id| u64::try_from(id).ok())
+    }
+}
 
 #[derive(Debug, Deserialize)]
-pub(super) struct GraphQlBatchEnvelope {
-    #[serde(rename = "data")]
-    pub(super) repos: Option<BTreeMap<String, Option<GraphQlRepoNode>>>,
+pub(super) struct GraphQlErrorEnvelope {
     #[serde(default)]
     pub(super) errors: Vec<GraphQlErrorEntry>,
 }
@@ -22,116 +222,9 @@ pub(super) struct GraphQlErrorEntry {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct GraphQlRepoNode {
-    pub(super) database_id: Option<u64>,
-    pub(super) name_with_owner: String,
-    pub(super) default_branch_ref: Option<GraphQlBranchName>,
-    pub(super) branches: Option<GraphQlRefConnection>,
-    pub(super) tags: Option<GraphQlRefConnection>,
-    pub(super) releases: Option<GraphQlReleaseConnection>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct GraphQlBranchName {
-    pub(super) name: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct GraphQlRefConnection {
-    #[serde(default)]
-    pub(super) nodes: Vec<Option<GraphQlRefNode>>,
-    #[serde(default, rename = "pageInfo")]
-    pub(super) cursor_page: Option<GraphQlCursorPage>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct GraphQlCursorPage {
-    #[serde(default)]
-    pub(super) has_next_page: bool,
-    pub(super) end_cursor: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct GraphQlRefPageEnvelope {
+pub(super) struct GraphQlDataEnvelope<T> {
     #[serde(rename = "data")]
-    pub(super) payload: Option<GraphQlRefPagePayload>,
-    #[serde(default)]
-    pub(super) errors: Vec<GraphQlErrorEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct GraphQlRefPagePayload {
-    pub(super) repository: Option<GraphQlRefPageRepo>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct GraphQlRefPageRepo {
-    pub(super) refs: Option<GraphQlRefConnection>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct GraphQlRefNode {
-    pub(super) name: String,
-    pub(super) target: Option<GraphQlTargetOid>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct GraphQlTargetOid {
-    pub(super) oid: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct GraphQlReleaseConnection {
-    #[serde(default)]
-    pub(super) nodes: Vec<Option<GraphQlReleaseNode>>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct GraphQlReleaseNode {
-    pub(super) tag_name: String,
-    pub(super) release_assets: Option<GraphQlAssetConnection>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct GraphQlAssetConnection {
-    #[serde(default)]
-    pub(super) nodes: Vec<Option<GraphQlAssetNode>>,
-    #[serde(default, rename = "pageInfo")]
-    pub(super) cursor_page: Option<GraphQlCursorPage>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct GraphQlAssetPageEnvelope {
-    #[serde(rename = "data")]
-    pub(super) payload: Option<GraphQlAssetPagePayload>,
-    #[serde(default)]
-    pub(super) errors: Vec<GraphQlErrorEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct GraphQlAssetPagePayload {
-    pub(super) repository: Option<GraphQlAssetPageRepo>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct GraphQlAssetPageRepo {
-    pub(super) release: Option<GraphQlAssetPageRelease>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct GraphQlAssetPageRelease {
-    pub(super) release_assets: Option<GraphQlAssetConnection>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct GraphQlAssetNode {
-    pub(super) name: String,
+    pub(super) payload: Option<T>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -139,81 +232,16 @@ pub(super) struct RepoByIdResponse {
     pub(super) full_name: String,
 }
 
-pub(super) fn build_batch_query(chunk: &[GitHubProbeTarget]) -> Result<String, ForgeError> {
-    let mut query = String::from("query {");
-    for (idx, target) in chunk.iter().enumerate() {
-        validate_slug_part(&target.owner)?;
-        validate_slug_part(&target.repo)?;
-        let owner_lit = json_string_literal(&target.owner)?;
-        let repo_lit = json_string_literal(&target.repo)?;
-        let rel_limit = target.release_limit.min(100);
-        let rel_block = if rel_limit > 0 {
-            format!(
-                r" releases(first: {rel_limit}, orderBy: {{ field: CREATED_AT, direction: DESC }}) {{ nodes {{ tagName releaseAssets(first: 100) {{ nodes {{ name }} pageInfo {{ hasNextPage endCursor }} }} }} }}"
-            )
-        } else {
-            String::new()
-        };
-        let _ = write!(
-            query,
-            r#" r{idx}: repository(owner: {owner_lit}, name: {repo_lit}) {{ databaseId nameWithOwner defaultBranchRef {{ name }} branches: refs(refPrefix: "refs/heads/", first: 100) {{ nodes {{ name target {{ oid }} }} pageInfo {{ hasNextPage endCursor }} }} tags: refs(refPrefix: "refs/tags/", first: 100) {{ nodes {{ name target {{ oid }} }} pageInfo {{ hasNextPage endCursor }} }}{rel_block} }}"#
-        );
-    }
-    query.push_str(" }");
-    Ok(query)
-}
-
-pub(super) fn build_refs_page_query(
-    owner: &str,
-    repo: &str,
-    ref_prefix: &str,
-    cursor: &str,
-) -> Result<String, ForgeError> {
-    validate_slug_part(owner)?;
-    validate_slug_part(repo)?;
-    let owner_lit = json_string_literal(owner)?;
-    let repo_lit = json_string_literal(repo)?;
-    let prefix_lit = json_string_literal(ref_prefix)?;
-    let cursor_lit = json_string_literal(cursor)?;
-    Ok(format!(
-        r"query {{ repository(owner: {owner_lit}, name: {repo_lit}) {{ refs(refPrefix: {prefix_lit}, first: 100, after: {cursor_lit}) {{ nodes {{ name target {{ oid }} }} pageInfo {{ hasNextPage endCursor }} }} }} }}"
-    ))
-}
-
-pub(super) fn build_release_assets_page_query(
-    owner: &str,
-    repo: &str,
-    tag_name: &str,
-    cursor: &str,
-) -> Result<String, ForgeError> {
-    validate_slug_part(owner)?;
-    validate_slug_part(repo)?;
-    let owner_lit = json_string_literal(owner)?;
-    let repo_lit = json_string_literal(repo)?;
-    let tag_lit = json_string_literal(tag_name)?;
-    let cursor_lit = json_string_literal(cursor)?;
-    Ok(format!(
-        r"query {{ repository(owner: {owner_lit}, name: {repo_lit}) {{ release(tagName: {tag_lit}) {{ releaseAssets(first: 100, after: {cursor_lit}) {{ nodes {{ name }} pageInfo {{ hasNextPage endCursor }} }} }} }} }}"
-    ))
-}
-
-fn json_string_literal(value: &str) -> Result<String, ForgeError> {
-    serde_json::to_string(value)
-        .ok()
-        .ok_or_else(|| ForgeError::InvalidSlug {
-            slug: value.to_owned(),
-        })
-}
-
-fn validate_slug_part(part: &str) -> Result<(), ForgeError> {
-    let ok = !part.is_empty()
-        && part
+pub(super) fn validate_slug_part(raw: &str) -> Result<(), ForgeError> {
+    let valid = !raw.is_empty()
+        && raw
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-    if !ok {
-        return Err(ForgeError::InvalidSlug {
-            slug: part.to_owned(),
-        });
+    if valid {
+        Ok(())
+    } else {
+        Err(ForgeError::InvalidSlug {
+            slug: raw.to_owned(),
+        })
     }
-    Ok(())
 }

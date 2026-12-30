@@ -8,7 +8,7 @@ use ctl_forge::{
     github::{
         GitHubClient, GitHubError,
         generated::{
-            client::ReposCreateReleaseParams,
+            client::{ReposCreateReleaseParams, ReposGetReleaseByTagParams},
             types::{ReposCreateReleaseBody, ReposCreateReleaseBodyMakeLatest},
         },
     },
@@ -63,6 +63,83 @@ pub struct SourceReleaseAsset {
     pub size_bytes: u64,
     /// Download URL for the asset bytes.
     pub download_url: String,
+}
+
+/// Metadata and downloadable assets fetched for one GitHub release by tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FetchedRelease {
+    /// Numeric GitHub release ID.
+    pub id: i64,
+    /// Release tag name.
+    pub tag: String,
+    /// Optional release title.
+    pub name: Option<String>,
+    /// Optional release notes body.
+    pub body: Option<String>,
+    /// Whether this release is a prerelease.
+    pub prerelease: bool,
+    /// Downloadable release assets.
+    pub assets: Vec<SourceReleaseAsset>,
+}
+
+/// Fetches a GitHub release by tag name along with its downloadable assets.
+///
+/// # Errors
+///
+/// Returns [`ForgeError::GitHub`] if the REST request fails or omits the
+/// numeric release ID.
+pub async fn fetch_release_by_tag(
+    client: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    tag: &str,
+) -> Result<FetchedRelease, ForgeError> {
+    let params = ReposGetReleaseByTagParams {
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+        tag: tag.to_owned(),
+    };
+    let release = match client.rest().repos_get_release_by_tag(params).send().await {
+        Ok(resp) => resp.into_value(),
+        Err(err) => {
+            return Err(ForgeError::GitHub(
+                client.map_rest_error("repos_get_release_by_tag", err).await,
+            ));
+        }
+    };
+    let id = release.id.ok_or_else(|| {
+        ForgeError::GitHub(GitHubError::Decode {
+            operation: "repos_get_release_by_tag",
+            message: format!("release for tag `{tag}` omitted numeric id"),
+        })
+    })?;
+    let assets = release
+        .assets
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|asset| {
+            let name = asset.name?;
+            let download_url = asset.browser_download_url?;
+            let size_bytes = asset
+                .size
+                .and_then(|size| u64::try_from(size).ok())
+                .unwrap_or(0);
+            Some(SourceReleaseAsset {
+                name,
+                size_bytes,
+                download_url,
+            })
+        })
+        .collect();
+    Ok(FetchedRelease {
+        id,
+        tag: release.tag_name.unwrap_or_else(|| tag.to_owned()),
+        name: release.name,
+        body: release.body,
+        prerelease: release.prerelease.unwrap_or(false),
+        assets,
+    })
 }
 
 /// Inputs to sync one release and its matched assets.

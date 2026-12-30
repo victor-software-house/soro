@@ -21,6 +21,7 @@ github = [
   "ctl-forge/github-orgs",
   "ctl-forge/github-repos",
   "ctl-forge/github-graphql",
+  "dep:cynic",
   "dep:reqwest",
   "dep:serde",
   "dep:serde_json",
@@ -30,6 +31,7 @@ github = [
 [dependencies]
 bok = { workspace = true, features = ["builder", "std"] }
 ctl-forge.workspace = true
+cynic = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

@@ -42,6 +42,11 @@ pub use soro_git as git;
 pub use crate::forkctl::{ForkLagReport, check_fork_lag, parse_forkctl_status_json};
 #[cfg(all(feature = "daemon", feature = "tasks"))]
 pub use crate::ops::serve_daemon;
+#[cfg(all(feature = "git", feature = "forge", feature = "tasks"))]
+pub use crate::ops::{
+    CatalogSyncSummary, MirrorRepoOutcome, MirrorSyncOptions, MirrorSyncReport,
+    has_github_token_env, lock_catalog_live, sync_catalog_with_mirrors, sync_mirrors,
+};
 #[cfg(all(feature = "git", feature = "tasks"))]
 pub use crate::ops::{LiveBranchProbeReport, ProbeFailure, probe_live_branch_tips, sync_catalog};
 pub use crate::{

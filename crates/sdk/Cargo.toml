@@ -45,10 +45,13 @@ tokio = { workspace = true, features = [
 
 [dev-dependencies]
 ctl-fixture.workspace = true
+flate2.workspace = true
 insta = { workspace = true, features = ["yaml"] }
 rstest.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
+wiremock.workspace = true
 
 [[test]]
 name = "it"

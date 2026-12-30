@@ -185,6 +185,10 @@ pub struct SyncArgs {
     /// Skip `post_clone` and `post_sync` lifecycle hooks.
     #[arg(long)]
     pub no_hooks: bool,
+    /// Re-verify mirror Actions, custom properties, and rulesets even on
+    /// already-provisioned mirrors.
+    #[arg(long)]
+    pub reconcile: bool,
 }
 
 /// Arguments for `soro check`.

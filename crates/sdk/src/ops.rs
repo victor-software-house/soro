@@ -1,6 +1,8 @@
 //! High-level workspace operations (`init`, `status`, `lock`, `sync`, and
 //! runtime helpers) shared by SDK consumers and the `soro` CLI.
 
+#[cfg(all(feature = "git", feature = "forge", feature = "tasks"))]
+mod mirror;
 #[cfg(all(feature = "git", feature = "tasks"))]
 mod sync;
 
@@ -34,6 +36,11 @@ use tokio::signal;
 #[cfg(all(feature = "git", feature = "tasks"))]
 use tokio::task::{Id as TaskId, JoinSet};
 
+#[cfg(all(feature = "git", feature = "forge", feature = "tasks"))]
+pub use self::mirror::{
+    CatalogSyncSummary, MirrorRepoOutcome, MirrorSyncOptions, MirrorSyncReport,
+    has_github_token_env, lock_catalog_live, sync_catalog_with_mirrors, sync_mirrors,
+};
 #[cfg(all(feature = "git", feature = "tasks"))]
 use self::sync::sync_single_repo;
 #[cfg(all(feature = "git", feature = "tasks"))]

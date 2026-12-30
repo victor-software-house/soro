@@ -325,16 +325,16 @@ mod github_tests {
         Mock::given(method("GET"))
             .and(path("/repos/acme-mirrors/demo/properties/values"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                { "property_name": "mirror", "value": "true" },
-                { "property_name": "stale_flag", "value": "legacy" }
+                { "property_name": "mirror", "value": "false" },
+                { "property_name": "org_managed_flag", "value": "keep-me" }
             ])))
             .mount(&server)
             .await;
 
         Mock::given(method("PATCH"))
             .and(path("/repos/acme-mirrors/demo/properties/values"))
-            .and(body_string_contains(r#""property_name":"stale_flag""#))
-            .and(body_string_contains(r#""value":null"#))
+            .and(body_string_contains(r#""property_name":"mirror""#))
+            .and(body_string_contains(r#""value":"true""#))
             .respond_with(ResponseTemplate::new(204))
             .mount(&server)
             .await;

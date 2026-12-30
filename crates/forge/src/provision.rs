@@ -7,6 +7,7 @@ use ctl_forge::github::{
     GitHubClient,
     generated::{
         client::{
+            ActionsGetGithubActionsPermissionsRepositoryParams,
             ActionsSetGithubActionsPermissionsRepositoryParams, ReposCreateInOrgParams,
             ReposCustomPropertiesForReposCreateOrUpdateRepositoryValuesParams,
             ReposCustomPropertiesForReposGetRepositoryValuesParams, ReposGetRepoRulesetsParams,
@@ -21,7 +22,7 @@ use ctl_forge::github::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use soro_core::{ActionsChange, MirrorVisibility};
+use soro_core::{ActionsChange, MirrorVisibility, hash_properties};
 
 use crate::error::ForgeError;
 
@@ -56,6 +57,70 @@ pub struct ProvisionOutcome {
     pub actions_updated: Option<ActionsChange>,
     /// True when custom properties were written.
     pub properties_patched: bool,
+}
+
+/// Live mirror Actions and managed custom-property state read by
+/// [`inspect_mirror_settings`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct MirrorSettingsSnapshot {
+    /// True when GitHub Actions is disabled on the mirror.
+    pub actions_disabled: bool,
+    /// Deterministic BLAKE3 digest of the observed values for managed keys.
+    pub custom_properties_hash: String,
+}
+
+/// Reads live GitHub Actions permissions and managed custom property values on
+/// `org/repo` so the sync planner can detect drift on existing mirrors.
+///
+/// Only properties declared in `managed_properties` are hashed, so unrelated
+/// organization properties never trigger spurious updates.
+///
+/// # Errors
+///
+/// Returns [`ForgeError::GitHub`] if either GitHub REST call fails.
+pub async fn inspect_mirror_settings(
+    client: &GitHubClient,
+    org: &str,
+    repo: &str,
+    managed_properties: &BTreeMap<String, String>,
+) -> Result<MirrorSettingsSnapshot, ForgeError> {
+    let perm_params = ActionsGetGithubActionsPermissionsRepositoryParams {
+        owner: org.to_owned(),
+        repo: repo.to_owned(),
+    };
+    let perms = match client
+        .rest()
+        .actions_get_github_actions_permissions_repository(perm_params)
+        .send()
+        .await
+    {
+        Ok(resp) => resp.into_value(),
+        Err(err) => {
+            return Err(ForgeError::GitHub(
+                client
+                    .map_rest_error("actions_get_github_actions_permissions_repository", err)
+                    .await,
+            ));
+        }
+    };
+    let actions_disabled = !perms.enabled.unwrap_or(true);
+
+    let existing = fetch_custom_property_map(client, org, repo).await?;
+    let observed: BTreeMap<String, String> = managed_properties
+        .keys()
+        .filter_map(|key| {
+            existing
+                .get(key.as_str())
+                .and_then(|val| val.as_ref())
+                .map(|val| (key.clone(), val.clone()))
+        })
+        .collect();
+
+    Ok(MirrorSettingsSnapshot {
+        actions_disabled,
+        custom_properties_hash: hash_properties(&observed),
+    })
 }
 
 /// Active rulesets read by [`audit_mirror_rulesets`].
@@ -240,12 +305,11 @@ async fn set_repo_actions(
     Ok(())
 }
 
-async fn patch_custom_properties(
+async fn fetch_custom_property_map(
     client: &GitHubClient,
     owner: &str,
     repo: &str,
-    properties: &BTreeMap<String, String>,
-) -> Result<bool, ForgeError> {
+) -> Result<BTreeMap<String, Option<String>>, ForgeError> {
     let get_params = ReposCustomPropertiesForReposGetRepositoryValuesParams {
         owner: owner.to_owned(),
         repo: repo.to_owned(),
@@ -269,8 +333,37 @@ async fn patch_custom_properties(
         }
     };
 
-    let mut entries: Vec<CustomPropertyValue> = properties
+    Ok(existing
+        .into_iter()
+        .filter_map(|item| {
+            let name = item.property_name?;
+            let text = match item.value {
+                Some(CustomPropertyBatchItemPayloadDefaultValue::Text(boxed)) => *boxed,
+                _ => None,
+            };
+            Some((name, text))
+        })
+        .collect())
+}
+
+async fn patch_custom_properties(
+    client: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    properties: &BTreeMap<String, String>,
+) -> Result<bool, ForgeError> {
+    if properties.is_empty() {
+        return Ok(false);
+    }
+    let current_values = fetch_custom_property_map(client, owner, repo).await?;
+
+    // Only patch managed keys declared in `properties` whose live value differs
+    // so unrelated organization custom properties are never cleared.
+    let entries: Vec<CustomPropertyValue> = properties
         .iter()
+        .filter(|(key, val)| {
+            current_values.get(key.as_str()).and_then(Option::as_deref) != Some(val.as_str())
+        })
         .map(|(key, val)| CustomPropertyValue {
             property_name: key.clone(),
             value: Some(CustomPropertyBatchItemPayloadDefaultValue::Text(Box::new(
@@ -278,17 +371,6 @@ async fn patch_custom_properties(
             ))),
         })
         .collect();
-
-    for current in existing {
-        if let Some(name) = current.property_name
-            && !properties.contains_key(&name)
-        {
-            entries.push(CustomPropertyValue {
-                property_name: name,
-                value: None,
-            });
-        }
-    }
 
     if entries.is_empty() {
         return Ok(false);

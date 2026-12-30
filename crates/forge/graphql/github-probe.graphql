@@ -1,0 +1,77 @@
+# Subset of GitHub's GraphQL schema matching ctl-forge's schema.docs.graphql.
+# All generated cynic Rust types bind to ctl_forge::github::graphql::schema so
+# rustc verifies every type, field, and argument against the full schema.
+
+scalar GitObjectID
+scalar URI
+
+enum OrderDirection {
+  ASC
+  DESC
+}
+
+enum ReleaseOrderField {
+  CREATED_AT
+  NAME
+}
+
+input ReleaseOrder {
+  direction: OrderDirection!
+  field: ReleaseOrderField!
+}
+
+type PageInfo {
+  endCursor: String
+  hasNextPage: Boolean!
+}
+
+interface GitObject {
+  oid: GitObjectID!
+}
+
+type Ref {
+  name: String!
+  target: GitObject
+}
+
+type RefConnection {
+  nodes: [Ref]
+  pageInfo: PageInfo!
+}
+
+type ReleaseAsset {
+  name: String!
+  size: Int!
+  downloadUrl: URI!
+}
+
+type ReleaseAssetConnection {
+  nodes: [ReleaseAsset]
+  pageInfo: PageInfo!
+}
+
+type Release {
+  tagName: String!
+  name: String
+  description: String
+  isPrerelease: Boolean!
+  releaseAssets(first: Int, after: String): ReleaseAssetConnection!
+}
+
+type ReleaseConnection {
+  nodes: [Release]
+  pageInfo: PageInfo!
+}
+
+type Repository {
+  databaseId: Int
+  nameWithOwner: String!
+  defaultBranchRef: Ref
+  refs(refPrefix: String!, first: Int, after: String): RefConnection
+  releases(first: Int, orderBy: ReleaseOrder): ReleaseConnection!
+  release(tagName: String!): Release
+}
+
+type Query {
+  repository(owner: String!, name: String!): Repository
+}
