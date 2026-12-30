@@ -345,34 +345,4 @@ fn read_local_remote_branch_tips(checkout_dir: &Path) -> Option<BTreeMap<String,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_ls_remote_lines_and_redaction_and_ssh_guard() {
-        let mut out = BTreeMap::new();
-        let req = BTreeSet::from(["main", "release"]);
-        for line in [
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/main",
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/heads/dev",
-            "cccccccccccccccccccccccccccccccccccccccc\trefs/tags/v1.0.0",
-            "malformed_line_without_tab",
-        ] {
-            parse_ls_remote_lines(line, &req, &mut out);
-        }
-        assert_eq!(out.len(), 1);
-        assert_eq!(
-            out.get("main").map(String::as_str),
-            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-        );
-        assert_eq!(
-            redact_userinfo("err https://u:pw@example.test/a.git https://plain.test/x"),
-            "err https://***@example.test/a.git https://plain.test/x"
-        );
-        assert_eq!(redact_userinfo("plain"), "plain");
-        let err =
-            probe_remote_snapshot("ssh://git@example.test/a.git", None, Duration::from_secs(5))
-                .expect_err("SSH must use fallback");
-        assert!(err.contains("SSH fallback"));
-    }
-}
+mod tests;

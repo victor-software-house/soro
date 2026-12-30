@@ -233,7 +233,14 @@ where
 }
 
 pub(super) fn resolve_https_auth(host: &str) -> Option<HttpAuth> {
-    let env_token = |name: &str| env::var(name).ok().filter(|val| !val.trim().is_empty());
+    resolve_https_auth_with(host, |name| env::var(name).ok())
+}
+
+fn resolve_https_auth_with(
+    host: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<HttpAuth> {
+    let env_token = |name: &str| lookup(name).filter(|val| !val.trim().is_empty());
     let token = if host.eq_ignore_ascii_case("github.com") {
         env_token("SORO_GITHUB_TOKEN")
             .or_else(|| env_token("GITHUB_TOKEN"))
@@ -247,11 +254,25 @@ pub(super) fn resolve_https_auth(host: &str) -> Option<HttpAuth> {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
 
-    #[test]
-    fn resolve_https_auth_handles_non_github_and_github_hosts() {
-        let _ = resolve_https_auth("github.com");
-        let _ = resolve_https_auth("example.test");
+    #[rstest]
+    #[case::github_primary("github.com", &[("SORO_GITHUB_TOKEN", "s1"), ("GITHUB_TOKEN", "g1")], true)]
+    #[case::github_fallback("GITHUB.COM", &[("GITHUB_TOKEN", "  "), ("GH_TOKEN", "gh1")], true)]
+    #[case::github_empty("github.com", &[("GITHUB_TOKEN", "   ")], false)]
+    #[case::other_ignores_gh_token("example.test", &[("GITHUB_TOKEN", "gh1")], false)]
+    #[case::other_uses_git_token("example.test", &[("SORO_GIT_TOKEN", "git1")], true)]
+    fn resolve_https_auth_with_selects_expected_token(
+        #[case] host: &str,
+        #[case] vars: &[(&str, &str)],
+        #[case] expected_some: bool,
+    ) {
+        let auth = resolve_https_auth_with(host, |name| {
+            vars.iter()
+                .find_map(|&(k, v)| (k == name).then(|| v.to_owned()))
+        });
+        assert_eq!(auth.is_some(), expected_some);
     }
 }
