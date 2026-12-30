@@ -1,0 +1,421 @@
+//! Pure-Rust local and Smart HTTP `git-upload-pack` fetch built on
+//! `ctl_git::gix` and `reqwest`.
+
+#[cfg(feature = "push")]
+mod pack_unpack;
+#[cfg(feature = "push")]
+mod smart_http;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use bok::Builder;
+use ctl_git::gix::{
+    self, ObjectId,
+    objs::{Exists as _, Kind as ObjKind, Write as _, tree::EntryKind},
+    refs::{
+        FullName, Target,
+        transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog},
+    },
+};
+#[cfg(feature = "push")]
+use ctl_git::{AllowedHosts, HttpAuth};
+
+use crate::{
+    error::GitError,
+    probe::{RemoteRefSnapshot, discover_local_refs},
+};
+
+const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Classified Git remote transport kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteTransport {
+    /// Local filesystem bare or working-tree Git directory.
+    Local(PathBuf),
+    /// Smart HTTP or HTTPS remote URL.
+    SmartHttp(String),
+    /// SSH remote (`ssh://...` or `user@host:path`).
+    Ssh(String),
+}
+
+/// Classifies `raw` into a [`RemoteTransport`] without touching the network.
+#[must_use]
+pub fn classify_remote(raw: &str) -> RemoteTransport {
+    let trimmed = raw.trim();
+    match trimmed.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") => {
+            let local = rest.strip_prefix("localhost").unwrap_or(rest);
+            RemoteTransport::Local(PathBuf::from(local))
+        }
+        Some((scheme, _))
+            if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") =>
+        {
+            RemoteTransport::SmartHttp(trimmed.to_owned())
+        }
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("ssh") => {
+            RemoteTransport::Ssh(trimmed.to_owned())
+        }
+        _ if is_scp_remote(trimmed) => RemoteTransport::Ssh(trimmed.to_owned()),
+        _ => RemoteTransport::Local(PathBuf::from(trimmed)),
+    }
+}
+
+/// Extracts the remote host for per-host concurrency limiting from scheme URLs
+/// (`https://host/path`, `ssh://user@host/path`) and shorthand SSH URLs
+/// (`git@host:owner/repo.git`). Returns `"local"` for local paths.
+#[must_use]
+pub fn remote_host(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("file") {
+            return "local";
+        }
+        let authority = rest.split('/').next().unwrap_or("");
+        let host_port = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        let host = host_port
+            .split_once(':')
+            .map_or(host_port, |(host, _)| host);
+        return if host.is_empty() { "local" } else { host };
+    }
+    if is_scp_remote(trimmed)
+        && let Some((left, _)) = trimmed.split_once(':')
+    {
+        let host = left.rsplit_once('@').map_or(left, |(_, host)| host);
+        if !host.is_empty() {
+            return host;
+        }
+    }
+    "local"
+}
+
+fn is_scp_remote(raw: &str) -> bool {
+    let Some((left, right)) = raw.split_once(':') else {
+        return false;
+    };
+    let is_windows_drive =
+        left.len() == 1 && left.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+    !left.is_empty()
+        && !right.is_empty()
+        && !left.contains('/')
+        && !left.contains('\\')
+        && !right.starts_with("//")
+        && !is_windows_drive
+}
+
+/// Inputs for [`fetch_remote`].
+#[derive(Debug, Builder)]
+pub struct FetchRequest<'a> {
+    /// Target local repository directory (bare or working tree).
+    pub repo_dir: &'a Path,
+    /// Remote repository path or URL.
+    pub remote_url: &'a str,
+    /// Local remote tracking namespace (defaults to `"origin"`).
+    #[bok(default = "origin")]
+    pub remote_name: &'a str,
+    /// Host allowlist and scheme policy for Smart HTTP fetches.
+    #[cfg(feature = "push")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "push")))]
+    pub allowed_hosts: Option<&'a AllowedHosts>,
+    /// Optional HTTP authentication credentials for Smart HTTP fetches.
+    #[cfg(feature = "push")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "push")))]
+    pub auth: Option<&'a HttpAuth>,
+    /// Request timeout for network fetches.
+    #[bok(default = DEFAULT_FETCH_TIMEOUT)]
+    pub timeout: Duration,
+}
+
+/// Summary of refs and objects synchronized by [`fetch_remote`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchOutcome {
+    /// Advertised default branch, branches, and tags fetched from the remote.
+    pub snapshot: RemoteRefSnapshot,
+    /// Number of objects written into the local object store during this fetch.
+    pub objects_written: usize,
+}
+
+/// Fetches branches, tags, and reachable objects from `request.remote_url`
+/// into `request.repo_dir` using pure Rust (`gix` + Smart HTTP), pruning
+/// removed remote branches and updating `refs/remotes/<remote>/HEAD`.
+///
+/// # Errors
+///
+/// Returns [`GitError::Protocol`] for unsupported transports or malformed wire
+/// frames, [`GitError::Transport`] / [`GitError::HttpStatus`] on HTTP errors,
+/// or [`GitError::Object`] / [`GitError::Io`] on local object or ref failures.
+pub fn fetch_remote(request: &FetchRequest<'_>) -> Result<FetchOutcome, GitError> {
+    match classify_remote(request.remote_url) {
+        RemoteTransport::Local(src_path) => {
+            fetch_local_repo(&src_path, request.repo_dir, request.remote_name)
+        }
+        RemoteTransport::SmartHttp(url) => fetch_smart_http(request, &url),
+        RemoteTransport::Ssh(url) => Err(GitError::Protocol {
+            message: format!(
+                "SSH remote `{url}` is not supported by pure-Rust transport; use an HTTPS remote URL"
+            ),
+        }),
+    }
+}
+
+#[cfg(feature = "push")]
+fn fetch_smart_http(request: &FetchRequest<'_>, url: &str) -> Result<FetchOutcome, GitError> {
+    smart_http::fetch_smart_http(request, url)
+}
+
+#[cfg(not(feature = "push"))]
+fn fetch_smart_http(_request: &FetchRequest<'_>, url: &str) -> Result<FetchOutcome, GitError> {
+    Err(GitError::Protocol {
+        message: format!("Smart HTTP fetch for `{url}` requires the `push` feature"),
+    })
+}
+
+fn fetch_local_repo(
+    src_path: &Path,
+    dst_path: &Path,
+    remote_name: &str,
+) -> Result<FetchOutcome, GitError> {
+    let src = open_repo(src_path)?;
+    let dst = open_repo(dst_path)?;
+    let snapshot = discover_local_refs(src_path)?;
+
+    let mut tip_oids = BTreeSet::new();
+    for hex in snapshot.branches.values().chain(snapshot.tags.values()) {
+        tip_oids.insert(parse_oid(hex)?);
+    }
+    let objects_written = copy_missing_objects(&src, &dst, &tip_oids)?;
+    apply_fetched_refs(&dst, remote_name, &snapshot)?;
+
+    Ok(FetchOutcome {
+        snapshot,
+        objects_written,
+    })
+}
+
+fn copy_missing_objects(
+    src: &gix::Repository,
+    dst: &gix::Repository,
+    tips: &BTreeSet<ObjectId>,
+) -> Result<usize, GitError> {
+    let mut visited = BTreeSet::new();
+    let mut stack: Vec<ObjectId> = tips.iter().copied().collect();
+    let mut written = 0_usize;
+
+    while let Some(oid) = stack.pop() {
+        if !visited.insert(oid) || dst.objects.exists(&oid) {
+            continue;
+        }
+        let obj = src.find_object(oid).map_err(|err| GitError::Object {
+            oid: oid.to_string(),
+            reason: err.to_string(),
+        })?;
+        let kind = obj.kind;
+        let data = obj.data.clone();
+        queue_object_children(src, oid, kind, &mut stack)?;
+        let _ = dst
+            .objects
+            .write_buf(kind, &data)
+            .map_err(|err| GitError::Object {
+                oid: oid.to_string(),
+                reason: format!("write fetched object: {err}"),
+            })?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+fn queue_object_children(
+    src: &gix::Repository,
+    oid: ObjectId,
+    kind: ObjKind,
+    stack: &mut Vec<ObjectId>,
+) -> Result<(), GitError> {
+    match kind {
+        ObjKind::Blob => Ok(()),
+        ObjKind::Tag => {
+            let tag = src.find_tag(oid).map_err(|err| GitError::Object {
+                oid: oid.to_string(),
+                reason: err.to_string(),
+            })?;
+            let target = tag
+                .target_id()
+                .map_err(|err| GitError::Object {
+                    oid: oid.to_string(),
+                    reason: err.to_string(),
+                })?
+                .detach();
+            stack.push(target);
+            Ok(())
+        }
+        ObjKind::Commit => {
+            let commit = src.find_commit(oid).map_err(|err| GitError::Object {
+                oid: oid.to_string(),
+                reason: err.to_string(),
+            })?;
+            let tree_oid = commit
+                .tree_id()
+                .map_err(|err| GitError::Object {
+                    oid: oid.to_string(),
+                    reason: err.to_string(),
+                })?
+                .detach();
+            stack.push(tree_oid);
+            for parent in commit.parent_ids() {
+                stack.push(parent.detach());
+            }
+            Ok(())
+        }
+        ObjKind::Tree => {
+            let tree = src.find_tree(oid).map_err(|err| GitError::Object {
+                oid: oid.to_string(),
+                reason: err.to_string(),
+            })?;
+            for entry_res in tree.iter() {
+                let entry = entry_res.map_err(|err| GitError::Object {
+                    oid: oid.to_string(),
+                    reason: err.to_string(),
+                })?;
+                if entry.mode().kind() != EntryKind::Commit {
+                    stack.push(entry.oid().to_owned());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(super) fn apply_fetched_refs(
+    dst: &gix::Repository,
+    remote_name: &str,
+    snapshot: &RemoteRefSnapshot,
+) -> Result<(), GitError> {
+    let prefix = format!("refs/remotes/{remote_name}/");
+    let head_ref_name = format!("{prefix}HEAD");
+    let mut edits = Vec::new();
+
+    for (branch, hex) in &snapshot.branches {
+        let oid = parse_oid(hex)?;
+        let full = parse_full_name(&format!("{prefix}{branch}"))?;
+        edits.push(update_oid_edit(full, oid));
+    }
+    for (tag, hex) in &snapshot.tags {
+        let oid = parse_oid(hex)?;
+        let full = parse_full_name(&format!("refs/tags/{tag}"))?;
+        edits.push(update_oid_edit(full, oid));
+    }
+    if let Some(default_branch) = snapshot.default_branch.as_deref()
+        && snapshot.branches.contains_key(default_branch)
+    {
+        let head_name = parse_full_name(&head_ref_name)?;
+        let target_name = parse_full_name(&format!("{prefix}{default_branch}"))?;
+        edits.push(RefEdit {
+            change: Change::Update {
+                log: LogChange {
+                    mode: RefLog::AndReference,
+                    force_create_reflog: false,
+                    message: "soro fetch".into(),
+                },
+                expected: PreviousValue::Any,
+                new: Target::Symbolic(target_name),
+            },
+            name: head_name,
+            deref: false,
+        });
+    }
+
+    let stale = collect_stale_remote_branches(dst, &prefix, &head_ref_name, &snapshot.branches)?;
+    for stale_ref in stale {
+        edits.push(RefEdit {
+            change: Change::Delete {
+                expected: PreviousValue::Any,
+                log: RefLog::AndReference,
+            },
+            name: parse_full_name(&stale_ref)?,
+            deref: false,
+        });
+    }
+
+    if !edits.is_empty() {
+        let _ = dst.edit_references(edits).map_err(|err| GitError::Object {
+            oid: prefix,
+            reason: format!("update fetched refs: {err}"),
+        })?;
+    }
+    Ok(())
+}
+
+fn collect_stale_remote_branches(
+    dst: &gix::Repository,
+    prefix: &str,
+    head_ref_name: &str,
+    live_branches: &BTreeMap<String, String>,
+) -> Result<Vec<String>, GitError> {
+    let platform = dst.references().map_err(|err| GitError::Object {
+        oid: prefix.to_owned(),
+        reason: err.to_string(),
+    })?;
+    let iter = platform.prefixed(prefix).map_err(|err| GitError::Object {
+        oid: prefix.to_owned(),
+        reason: err.to_string(),
+    })?;
+    let mut stale = Vec::new();
+    for reference in iter.flatten() {
+        let full = reference.name().as_bstr().to_string();
+        if full == head_ref_name {
+            continue;
+        }
+        if let Some(short) = full.strip_prefix(prefix)
+            && !live_branches.contains_key(short)
+        {
+            stale.push(full);
+        }
+    }
+    Ok(stale)
+}
+
+fn update_oid_edit(name: FullName, oid: ObjectId) -> RefEdit {
+    RefEdit {
+        change: Change::Update {
+            log: LogChange {
+                mode: RefLog::AndReference,
+                force_create_reflog: false,
+                message: "soro fetch".into(),
+            },
+            expected: PreviousValue::Any,
+            new: Target::Object(oid),
+        },
+        name,
+        deref: false,
+    }
+}
+
+fn parse_full_name(name: &str) -> Result<FullName, GitError> {
+    FullName::try_from(name.to_owned()).map_err(|err| GitError::Protocol {
+        message: format!("invalid git ref `{name}`: {err}"),
+    })
+}
+
+pub(super) fn open_repo(path: &Path) -> Result<gix::Repository, GitError> {
+    let mut repo = gix::open(path).map_err(|err| GitError::Object {
+        oid: String::from("HEAD"),
+        reason: format!("open repo {}: {err}", path.display()),
+    })?;
+    if repo.committer().is_none() {
+        let mut cfg = repo.config_snapshot_mut();
+        let _ = cfg.set_raw_value(&"user.name", "soro");
+        let _ = cfg.set_raw_value(&"user.email", "soro@local");
+    }
+    Ok(repo)
+}
+
+pub(super) fn parse_oid(hex: &str) -> Result<ObjectId, GitError> {
+    ObjectId::from_hex(hex.as_bytes()).map_err(|err| GitError::Object {
+        oid: hex.to_owned(),
+        reason: err.to_string(),
+    })
+}

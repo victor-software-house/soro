@@ -483,3 +483,32 @@ fn check_renders_redacted_probe_failures_for_unreachable_upstreams() {
         "probe failure output redacts url userinfo"
     );
 }
+
+#[cfg(unix)]
+#[rstest]
+fn sync_and_check_run_pure_rust_with_empty_path() {
+    use crate::common::run_soro_with_path;
+
+    let suite = stage_sync_workspace_fixture();
+    let synced = run_soro_with_path(
+        suite.path(),
+        &["sync", "--no-hooks", "--format", "json"],
+        "",
+    );
+    assert_eq!(
+        synced.code, 0,
+        "sync succeeded with empty PATH (zero git binary): {}",
+        synced.stderr
+    );
+    assert!(
+        suite.path().join("repos/alpha/README.md").is_file(),
+        "pure-Rust checkout materialized working tree"
+    );
+
+    let checked = run_soro_with_path(suite.path(), &["check", "--format", "json"], "");
+    assert_eq!(
+        checked.code, 0,
+        "check succeeded with empty PATH (zero git binary): {}",
+        checked.stderr
+    );
+}

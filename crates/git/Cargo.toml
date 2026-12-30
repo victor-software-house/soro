@@ -16,12 +16,13 @@ rustdoc-args = ["--cap-lints", "warn"]
 
 [features]
 default = []
-push = ["ctl-git/push", "dep:base64", "dep:reqwest"]
+push = ["ctl-git/push", "dep:base64", "dep:flate2", "dep:reqwest"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }
 bok = { workspace = true, features = ["builder", "std"] }
 ctl-git.workspace = true
+flate2 = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 serde.workspace = true
 soro-core.workspace = true

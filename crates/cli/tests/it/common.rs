@@ -97,6 +97,11 @@ fn run_git(cwd: &Path, args: &[&str]) {
 
 #[expect(clippy::expect_used, reason = "integration test helper")]
 pub(crate) fn run_soro(cwd: &Path, args: &[&str]) -> CliOutput {
+    run_soro_with_path(cwd, args, "/usr/bin:/bin:/usr/local/bin")
+}
+
+#[expect(clippy::expect_used, reason = "integration test helper")]
+pub(crate) fn run_soro_with_path(cwd: &Path, args: &[&str], path_env: &str) -> CliOutput {
     let bin = env!("CARGO_BIN_EXE_soro");
     let home = cwd.join(".test-home");
     fs::create_dir_all(&home).expect("creates private home");
@@ -104,7 +109,7 @@ pub(crate) fn run_soro(cwd: &Path, args: &[&str]) -> CliOutput {
     cmd.current_dir(cwd)
         .args(args)
         .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/local/bin")
+        .env("PATH", path_env)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_CACHE_HOME", home.join(".cache"))

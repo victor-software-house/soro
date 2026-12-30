@@ -1,10 +1,18 @@
-//! Pure-Rust Git Smart HTTP `info/refs` ref discovery with zero pack transfer.
+//! Pure-Rust Git local and Smart HTTP `info/refs` ref discovery with zero
+//! pack transfer.
 
-use std::{collections::BTreeMap, str, time::Duration};
+use std::{collections::BTreeMap, path::Path};
+#[cfg(feature = "push")]
+use std::{str, time::Duration};
 
+#[cfg(feature = "push")]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+#[cfg(feature = "push")]
 use bok::Builder;
+use ctl_git::gix;
+#[cfg(feature = "push")]
 use ctl_git::{AllowedHosts, HttpAuth};
+#[cfg(feature = "push")]
 use reqwest::{
     StatusCode,
     blocking::Client,
@@ -14,13 +22,17 @@ use reqwest::{
 
 use crate::error::GitError;
 
+#[cfg(feature = "push")]
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[cfg(feature = "push")]
 fn default_user_agent() -> String {
     format!("soro-git/{}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Request options for [`discover_upload_refs`].
+#[cfg(feature = "push")]
+#[cfg_attr(docsrs, doc(cfg(feature = "push")))]
 #[derive(Debug, Builder)]
 pub struct ProbeRequest<'a> {
     /// Smart HTTP repository base URL (for example
@@ -38,16 +50,69 @@ pub struct ProbeRequest<'a> {
     pub timeout: Duration,
 }
 
-/// Live ref snapshot returned by `info/refs?service=git-upload-pack`.
+/// Live ref snapshot returned by local inspection or Smart HTTP
+/// `info/refs?service=git-upload-pack`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRefSnapshot {
-    /// Upstream default branch parsed from `symref=HEAD:refs/heads/<name>`.
+    /// Upstream default branch parsed from `HEAD` or
+    /// `symref=HEAD:refs/heads/<name>`.
     pub default_branch: Option<String>,
     /// Advertised branch names mapped to 40-hex commit hashes.
     pub branches: BTreeMap<String, String>,
     /// Advertised tag names mapped to 40-hex object hashes (peeled `^{}`
     /// entries excluded).
     pub tags: BTreeMap<String, String>,
+}
+
+/// Reads advertised branches, tags, and symbolic `HEAD` from a local bare or
+/// working-tree Git repository via `gix` without spawning `git`.
+///
+/// # Errors
+///
+/// Returns [`GitError::Object`] if opening the repository or reading refs
+/// fails.
+pub fn discover_local_refs(repo_path: &Path) -> Result<RemoteRefSnapshot, GitError> {
+    let repo = gix::open(repo_path).map_err(|err| GitError::Object {
+        oid: String::from("HEAD"),
+        reason: format!("open local remote {}: {err}", repo_path.display()),
+    })?;
+    let default_branch = repo
+        .head()
+        .ok()
+        .and_then(|head| head.referent_name().map(|name| name.as_bstr().to_string()))
+        .and_then(|full| full.strip_prefix("refs/heads/").map(str::to_owned));
+    let branches = collect_local_prefix(&repo, "refs/heads/")?;
+    let tags = collect_local_prefix(&repo, "refs/tags/")?;
+    Ok(RemoteRefSnapshot {
+        default_branch,
+        branches,
+        tags,
+    })
+}
+
+fn collect_local_prefix(
+    repo: &gix::Repository,
+    prefix: &str,
+) -> Result<BTreeMap<String, String>, GitError> {
+    let platform = repo.references().map_err(|err| GitError::Object {
+        oid: prefix.to_owned(),
+        reason: err.to_string(),
+    })?;
+    let iter = platform.prefixed(prefix).map_err(|err| GitError::Object {
+        oid: prefix.to_owned(),
+        reason: err.to_string(),
+    })?;
+    let mut out = BTreeMap::new();
+    for reference in iter.flatten() {
+        let full = reference.name().as_bstr().to_string();
+        let Some(short) = full.strip_prefix(prefix) else {
+            continue;
+        };
+        if let Some(oid) = reference.try_id() {
+            out.insert(short.to_owned(), oid.to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// Probes a Git remote over Smart HTTP `info/refs?service=git-upload-pack`
@@ -58,6 +123,8 @@ pub struct RemoteRefSnapshot {
 /// Returns [`GitError::Push`] if URL or host validation fails,
 /// [`GitError::Transport`] or [`GitError::HttpStatus`] on HTTP errors, or
 /// [`GitError::Protocol`] when pkt-line framing is malformed.
+#[cfg(feature = "push")]
+#[cfg_attr(docsrs, doc(cfg(feature = "push")))]
 pub fn discover_upload_refs(request: &ProbeRequest<'_>) -> Result<RemoteRefSnapshot, GitError> {
     let mut base_url = request.allowed_hosts.validate_url(request.remote_url)?;
     base_url.set_query(None);
@@ -105,6 +172,7 @@ pub fn discover_upload_refs(request: &ProbeRequest<'_>) -> Result<RemoteRefSnaps
     parse_upload_pack_refs(&bytes, &secrets)
 }
 
+#[cfg(feature = "push")]
 pub(crate) fn encode_auth_header(auth: &HttpAuth) -> Result<HeaderValue, GitError> {
     let raw = match auth {
         HttpAuth::Basic { username, secret } => {
@@ -122,6 +190,7 @@ pub(crate) fn encode_auth_header(auth: &HttpAuth) -> Result<HeaderValue, GitErro
     Ok(header)
 }
 
+#[cfg(feature = "push")]
 pub(crate) fn auth_secrets(auth: Option<&HttpAuth>) -> Vec<String> {
     let Some(creds) = auth else {
         return Vec::new();
@@ -143,6 +212,7 @@ pub(crate) fn auth_secrets(auth: Option<&HttpAuth>) -> Vec<String> {
     }
 }
 
+#[cfg(feature = "push")]
 pub(crate) fn redact_all(text: &str, secrets: &[String]) -> String {
     let mut out = text.to_owned();
     for secret in secrets {
@@ -153,12 +223,14 @@ pub(crate) fn redact_all(text: &str, secrets: &[String]) -> String {
     out
 }
 
+#[cfg(feature = "push")]
 #[derive(Debug)]
 pub(crate) enum PktLine {
     Flush,
     Payload(Vec<u8>),
 }
 
+#[cfg(feature = "push")]
 pub(crate) fn parse_pkt_lines(input: &[u8], secrets: &[String]) -> Result<Vec<PktLine>, GitError> {
     let mut out = Vec::new();
     let mut pos = 0_usize;
@@ -192,6 +264,7 @@ pub(crate) fn parse_pkt_lines(input: &[u8], secrets: &[String]) -> Result<Vec<Pk
     Ok(out)
 }
 
+#[cfg(feature = "push")]
 pub(crate) fn encode_pkt_line(payload: &[u8], out: &mut Vec<u8>) -> Result<(), GitError> {
     let total = payload.len() + 4;
     if total > 0xffff {
@@ -205,6 +278,7 @@ pub(crate) fn encode_pkt_line(payload: &[u8], out: &mut Vec<u8>) -> Result<(), G
     Ok(())
 }
 
+#[cfg(feature = "push")]
 fn parse_upload_pack_refs(body: &[u8], secrets: &[String]) -> Result<RemoteRefSnapshot, GitError> {
     let packets = parse_pkt_lines(body, secrets)?;
     let mut iter = packets.into_iter().peekable();

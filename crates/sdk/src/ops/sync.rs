@@ -1,5 +1,5 @@
-//! Per-repo fetch, safe fast-forward checkout, and retryable `post_clone`
-//! hook helpers for [`super::sync_catalog`].
+//! Pure-Rust per-repo fetch, safe fast-forward checkout, live branch probing,
+//! and retryable `post_clone` hook helpers for [`super::sync_catalog`].
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -7,23 +7,26 @@ use std::{
     io::Error as IoError,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use serde::Serialize;
 use soro_core::{CatalogLock, CheckoutMode, RepoLockStatus, ResolvedCatalog, ResolvedRepo};
-use soro_git::{CheckoutOutcome, CheckoutSpec, gix, prepare_checkout};
-use tokio::task::{Id as TaskId, JoinSet};
+use soro_git::{
+    AllowedHosts, CheckoutOutcome, CheckoutSpec, CheckoutTarget, FetchRequest, GitError,
+    ProbeRequest, RemoteRefSnapshot, RemoteTransport, checkout_worktree_ref, classify_remote,
+    discover_local_refs, discover_upload_refs, fetch_remote, gix, prepare_checkout, ref_exists,
+    remote_host,
+};
+use tokio::task::{Id as TaskId, JoinSet, spawn_blocking};
 
 use crate::{
     error::SdkError,
     findings::{FindingSeverity, canonical_upstream, pin_as_branch},
     ops::{RepoSyncRow, SyncRequest},
-    process::{ChildSpec, EnvPolicy, run_child, run_child_bounded},
     scheduler::WorkScheduler,
     tasks::{HookPhase, run_hooks},
 };
-
-const LS_REMOTE_PATTERN_CHUNK: usize = 100;
 
 /// One live upstream branch probe failure or cached fallback notice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -142,271 +145,71 @@ async fn fetch_and_checkout_repo(
     target_dir: &Path,
     scheduler: &WorkScheduler,
 ) -> Result<(), SdkError> {
-    let host = upstream_host(remote_url);
-    let timeout = catalog.manifest.catalog.timeouts.transfer;
-    let task_timeout = catalog.manifest.catalog.timeouts.task;
-    let empty_env = BTreeMap::new();
-    let fetch_args = vec![
-        "fetch".to_owned(),
-        "--prune".to_owned(),
-        "origin".to_owned(),
-    ];
+    let host = remote_host(remote_url);
+    let timeout = Duration::from_secs(catalog.manifest.catalog.timeouts.transfer);
+    let fetch_dir = target_dir.to_path_buf();
+    let fetch_url = remote_url.to_owned();
+
     let _ = scheduler
-        .run_network(
-            host,
-            run_child(
-                &ChildSpec::builder()
-                    .program("git")
-                    .args(&fetch_args)
-                    .cwd(target_dir)
-                    .env(&empty_env)
-                    .env_policy(EnvPolicy::InheritOverlay)
-                    .timeout_secs(timeout)
-                    .build(),
-            ),
-        )
+        .run_network(host, async move {
+            run_blocking_git(fetch_dir, move |dir| {
+                fetch_remote(
+                    &FetchRequest::builder()
+                        .repo_dir(dir)
+                        .remote_url(&fetch_url)
+                        .timeout(timeout)
+                        .build(),
+                )
+            })
+            .await
+        })
         .await?;
 
     if repo.checkout == CheckoutMode::Bare {
         return Ok(());
     }
 
-    let _ = scheduler
-        .run_network(
-            host,
-            run_child(
-                &ChildSpec::builder()
-                    .program("git")
-                    .args(&[
-                        "remote".to_owned(),
-                        "set-head".to_owned(),
-                        "origin".to_owned(),
-                        "--auto".to_owned(),
-                    ])
-                    .cwd(target_dir)
-                    .env(&empty_env)
-                    .env_policy(EnvPolicy::InheritOverlay)
-                    .timeout_secs(timeout)
-                    .build(),
-            ),
-        )
-        .await;
-
-    checkout_target_ref(repo, target_dir, task_timeout, scheduler).await
+    let checkout_dir = target_dir.to_path_buf();
+    let pin = repo.entry.pin.trim().to_owned();
+    scheduler
+        .run_local(async move {
+            run_blocking_git(checkout_dir, move |dir| apply_worktree_pin(dir, &pin)).await
+        })
+        .await
 }
 
-async fn checkout_target_ref(
-    repo: &ResolvedRepo,
-    target_dir: &Path,
-    timeout: u64,
-    scheduler: &WorkScheduler,
-) -> Result<(), SdkError> {
-    let pin = repo.entry.pin.trim();
-    match pin {
-        "" | "latest" => {
-            let default_branch = resolve_origin_default_branch(target_dir, timeout).await?;
-            checkout_and_ff_branch(&default_branch, target_dir, timeout, scheduler).await
-        }
+fn apply_worktree_pin(target_dir: &Path, pin: &str) -> Result<(), GitError> {
+    let target = match pin {
+        "" | "latest" => CheckoutTarget::DefaultBranch,
         other => match other.strip_prefix("refs/heads/") {
-            Some(branch) => checkout_and_ff_branch(branch, target_dir, timeout, scheduler).await,
-            None if remote_branch_exists(other, target_dir).await => {
-                checkout_and_ff_branch(other, target_dir, timeout, scheduler).await
+            Some(branch) => CheckoutTarget::Branch(branch),
+            None if ref_exists(target_dir, &format!("refs/remotes/origin/{other}"))? => {
+                CheckoutTarget::Branch(other)
             }
-            None => checkout_detached_pin(other, target_dir, timeout, scheduler).await,
+            None => CheckoutTarget::Detached(other),
         },
-    }
-}
-
-async fn checkout_detached_pin(
-    pin: &str,
-    target_dir: &Path,
-    timeout: u64,
-    scheduler: &WorkScheduler,
-) -> Result<(), SdkError> {
-    let empty_env = BTreeMap::new();
-    let args = vec!["checkout".to_owned(), "--detach".to_owned(), pin.to_owned()];
-    let _ = scheduler
-        .run_local(run_child(
-            &ChildSpec::builder()
-                .program("git")
-                .args(&args)
-                .cwd(target_dir)
-                .env(&empty_env)
-                .env_policy(EnvPolicy::InheritOverlay)
-                .timeout_secs(timeout)
-                .build(),
-        ))
-        .await?;
+    };
+    let _ = checkout_worktree_ref(target_dir, "origin", target)?;
     Ok(())
 }
 
-async fn checkout_and_ff_branch(
-    branch: &str,
-    target_dir: &Path,
-    timeout: u64,
-    scheduler: &WorkScheduler,
-) -> Result<(), SdkError> {
-    let empty_env = BTreeMap::new();
-    let local_exists = git_ref_exists(&format!("refs/heads/{branch}"), target_dir).await;
-    if !local_exists {
-        let args = vec![
-            "checkout".to_owned(),
-            "-b".to_owned(),
-            branch.to_owned(),
-            format!("origin/{branch}"),
-        ];
-        let _ = scheduler
-            .run_local(run_child(
-                &ChildSpec::builder()
-                    .program("git")
-                    .args(&args)
-                    .cwd(target_dir)
-                    .env(&empty_env)
-                    .env_policy(EnvPolicy::InheritOverlay)
-                    .timeout_secs(timeout)
-                    .build(),
-            ))
-            .await?;
-        return Ok(());
-    }
-
-    let checkout_args = vec!["checkout".to_owned(), branch.to_owned()];
-    let _ = scheduler
-        .run_local(run_child(
-            &ChildSpec::builder()
-                .program("git")
-                .args(&checkout_args)
-                .cwd(target_dir)
-                .env(&empty_env)
-                .env_policy(EnvPolicy::InheritOverlay)
-                .timeout_secs(timeout)
-                .build(),
-        ))
-        .await?;
-
-    let merge_args = vec![
-        "merge".to_owned(),
-        "--ff-only".to_owned(),
-        format!("origin/{branch}"),
-    ];
-    let _ = scheduler
-        .run_local(run_child(
-            &ChildSpec::builder()
-                .program("git")
-                .args(&merge_args)
-                .cwd(target_dir)
-                .env(&empty_env)
-                .env_policy(EnvPolicy::InheritOverlay)
-                .timeout_secs(timeout)
-                .build(),
-        ))
-        .await?;
-    Ok(())
+async fn run_blocking_git<T, F>(path: PathBuf, work: F) -> Result<T, SdkError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Path) -> Result<T, GitError> + Send + 'static,
+{
+    let err_path = path.clone();
+    let joined = spawn_blocking(move || work(&path))
+        .await
+        .map_err(|err| SdkError::Io {
+            path: err_path,
+            source: IoError::other(format!("git worker panicked or cancelled: {err}")),
+        })?;
+    joined.map_err(SdkError::Git)
 }
 
-async fn resolve_origin_default_branch(
-    target_dir: &Path,
-    timeout: u64,
-) -> Result<String, SdkError> {
-    let empty_env = BTreeMap::new();
-    let symref_args = vec![
-        "symbolic-ref".to_owned(),
-        "--short".to_owned(),
-        "refs/remotes/origin/HEAD".to_owned(),
-    ];
-    if let Ok(out) = run_child(
-        &ChildSpec::builder()
-            .program("git")
-            .args(&symref_args)
-            .cwd(target_dir)
-            .env(&empty_env)
-            .env_policy(EnvPolicy::InheritOverlay)
-            .timeout_secs(timeout)
-            .build(),
-    )
-    .await
-        && let Some(branch) = out.stdout.trim().strip_prefix("origin/")
-        && !branch.is_empty()
-    {
-        return Ok(branch.to_owned());
-    }
-
-    let ls_args = vec![
-        "ls-remote".to_owned(),
-        "--symref".to_owned(),
-        "origin".to_owned(),
-        "HEAD".to_owned(),
-    ];
-    if let Ok(out) = run_child(
-        &ChildSpec::builder()
-            .program("git")
-            .args(&ls_args)
-            .cwd(target_dir)
-            .env(&empty_env)
-            .env_policy(EnvPolicy::InheritOverlay)
-            .timeout_secs(timeout)
-            .build(),
-    )
-    .await
-        && let Some(branch) = parse_ls_remote_head_symref(&out.stdout)
-    {
-        return Ok(branch);
-    }
-
-    Err(SdkError::Io {
-        path: target_dir.to_path_buf(),
-        source: IoError::other("unable to resolve default branch from origin HEAD"),
-    })
-}
-
-fn parse_ls_remote_head_symref(stdout: &str) -> Option<String> {
-    for line in stdout.lines() {
-        if let Some(rest) = line.strip_prefix("ref: refs/heads/")
-            && let Some((branch, target)) = rest.split_once('\t')
-            && target.trim() == "HEAD"
-            && !branch.is_empty()
-        {
-            return Some(branch.to_owned());
-        }
-    }
-    None
-}
-
-async fn remote_branch_exists(name: &str, target_dir: &Path) -> bool {
-    git_ref_exists(&format!("refs/remotes/origin/{name}"), target_dir).await
-}
-
-async fn git_ref_exists(full_ref: &str, target_dir: &Path) -> bool {
-    let empty_env = BTreeMap::new();
-    run_child(
-        &ChildSpec::builder()
-            .program("git")
-            .args(&[
-                "rev-parse".to_owned(),
-                "--verify".to_owned(),
-                "--quiet".to_owned(),
-                full_ref.to_owned(),
-            ])
-            .cwd(target_dir)
-            .env(&empty_env)
-            .env_policy(EnvPolicy::InheritOverlay)
-            .timeout_secs(10)
-            .build(),
-    )
-    .await
-    .is_ok()
-}
-
-fn upstream_host(upstream: &str) -> &str {
-    upstream.split_once("://").map_or("local", |(_, rest)| {
-        rest.split('/')
-            .next()
-            .filter(|host| !host.is_empty())
-            .unwrap_or("local")
-    })
-}
-
-/// Fetches live branch tips in parallel for each locked repo.
+/// Fetches live branch tips in parallel for each locked repo using pure-Rust
+/// `gix` local reads or Smart HTTP `info/refs` discovery.
 ///
 /// Reports probe errors as findings and falls back to local tips if present.
 pub async fn probe_live_branch_tips(
@@ -419,7 +222,7 @@ pub async fn probe_live_branch_tips(
     ));
     let mut join_set = JoinSet::new();
     let mut task_keys: BTreeMap<TaskId, String> = BTreeMap::new();
-    let http_timeout = catalog.manifest.catalog.timeouts.http;
+    let http_timeout = Duration::from_secs(catalog.manifest.catalog.timeouts.http);
 
     for key in selected_keys {
         let Some(repo_entry) = catalog.repos.get(key) else {
@@ -435,13 +238,11 @@ pub async fn probe_live_branch_tips(
         }
         let key_owned = key.clone();
         let upstream = canonical_upstream(&repo_entry.entry.upstream);
-        let root_dir = catalog.root_dir.clone();
         let checkout_dir = catalog.root_dir.join(&repo_entry.rel_path);
         let sched = Arc::clone(&scheduler);
         let handle = join_set.spawn(async move {
             let outcome =
-                probe_single_repo_tips(&upstream, &branch_names, &root_dir, http_timeout, &sched)
-                    .await;
+                probe_single_repo_tips(&upstream, &branch_names, http_timeout, &sched).await;
             (key_owned, checkout_dir, outcome)
         });
         task_keys.insert(handle.id(), key.clone());
@@ -493,72 +294,59 @@ pub async fn probe_live_branch_tips(
 async fn probe_single_repo_tips(
     upstream: &str,
     branch_names: &[String],
-    root_dir: &Path,
-    timeout: u64,
+    timeout: Duration,
     scheduler: &WorkScheduler,
 ) -> Result<BTreeMap<String, String>, String> {
-    let host = upstream_host(upstream);
-    let empty_env = BTreeMap::new();
-    let requested: BTreeSet<&str> = branch_names.iter().map(String::as_str).collect();
-    let mut branches = BTreeMap::new();
+    let host = remote_host(upstream);
+    let upstream_owned = upstream.to_owned();
+    let requested: BTreeSet<String> = branch_names.iter().cloned().collect();
 
-    for chunk in branch_names.chunks(LS_REMOTE_PATTERN_CHUNK) {
-        let mut args = vec![
-            "ls-remote".to_owned(),
-            "--heads".to_owned(),
-            "--".to_owned(),
-            upstream.to_owned(),
-        ];
-        args.extend(chunk.iter().map(|branch| format!("refs/heads/{branch}")));
-        let bounded = scheduler
-            .run_network(
-                host,
-                run_child_bounded(
-                    &ChildSpec::builder()
-                        .program("git")
-                        .args(&args)
-                        .cwd(root_dir)
-                        .env(&empty_env)
-                        .env_policy(EnvPolicy::InheritOverlay)
-                        .timeout_secs(timeout)
-                        .build(),
-                ),
-            )
-            .await
-            .map_err(|err| format_probe_error(&err, upstream))?;
-        if bounded.truncated {
-            return Err("git ls-remote output exceeded byte cap".to_owned());
-        }
-        for line in bounded.output.stdout.lines() {
-            if let Some((oid, ref_name)) = line.split_once('\t')
-                && let Some(branch) = ref_name.strip_prefix("refs/heads/")
-                && requested.contains(branch)
-            {
-                branches.insert(branch.to_owned(), oid.trim().to_owned());
-            }
-        }
-    }
-    Ok(branches)
+    let snapshot = scheduler
+        .run_network(host, async move {
+            spawn_blocking(move || probe_remote_snapshot(&upstream_owned, timeout))
+                .await
+                .map_err(|err| format!("probe worker failed: {err}"))?
+        })
+        .await
+        .map_err(|reason| redact_userinfo(&reason.replace(upstream, "<upstream>")))?;
+
+    let filtered = snapshot
+        .branches
+        .into_iter()
+        .filter(|(branch, _)| requested.contains(branch))
+        .collect();
+    Ok(filtered)
 }
 
-fn format_probe_error(err: &SdkError, upstream: &str) -> String {
-    if let SdkError::ChildFailed {
-        argv: _,
-        status,
-        stderr,
-    } = err
-    {
-        let safe_stderr = redact_userinfo(&stderr.replace(upstream, "<upstream>"));
-        format!("git ls-remote failed ({status}): {safe_stderr}")
-    } else if let SdkError::ChildTimeout {
-        argv: _,
-        timeout_secs,
-        stderr: _,
-    } = err
-    {
-        format!("git ls-remote timed out after {timeout_secs}s")
+fn probe_remote_snapshot(upstream: &str, timeout: Duration) -> Result<RemoteRefSnapshot, String> {
+    let res = match classify_remote(upstream) {
+        RemoteTransport::Local(path) => discover_local_refs(&path),
+        RemoteTransport::SmartHttp(url) => {
+            let hosts = allowed_hosts_for_url(&url);
+            discover_upload_refs(
+                &ProbeRequest::builder()
+                    .remote_url(&url)
+                    .allowed_hosts(&hosts)
+                    .timeout(timeout)
+                    .build(),
+            )
+        }
+        RemoteTransport::Ssh(url) => Err(GitError::Protocol {
+            message: format!(
+                "SSH remote `{url}` is not supported by pure-Rust transport; use an HTTPS remote URL"
+            ),
+        }),
+    };
+    res.map_err(|err| err.to_string())
+}
+
+fn allowed_hosts_for_url(url: &str) -> AllowedHosts {
+    let host = remote_host(url);
+    let hosts = AllowedHosts::new([host]);
+    if url.starts_with("http://") {
+        hosts.allow_insecure_loopback_http()
     } else {
-        redact_userinfo(&err.to_string().replace(upstream, "<upstream>"))
+        hosts
     }
 }
 
@@ -571,7 +359,10 @@ fn redact_userinfo(text: &str) -> String {
         let auth_end = after_scheme
             .find(['/', ' ', '\t', '\n', '"', '\''])
             .unwrap_or(after_scheme.len());
-        let (authority, tail) = after_scheme.split_at(auth_end);
+        let Some((authority, tail)) = after_scheme.split_at_checked(auth_end) else {
+            out.push_str(after_scheme);
+            return out;
+        };
         if let Some((_, host)) = authority.rsplit_once('@') {
             out.push_str("***@");
             out.push_str(host);

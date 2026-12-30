@@ -3,7 +3,7 @@ schema_version: 6
 prefix: SORO
 style:
   timezone: "-03:00"
-active: null
+active: SORO-001
 queue:
   - id: SORO-001
     title: Wire end-to-end mirror sync pipeline into soro-sdk and CLI
@@ -21,23 +21,6 @@ queue:
       - 2026-12-30 03:35, sync_catalog and lock_catalog currently operate only on local checkouts and copy prior lockfile mirror metadata forward without live probing or mirror writes.
       - 2026-12-30 03:35, soro-forge::provision::patch_custom_properties writes value=None for existing org properties absent from mirror.custom_properties, which would clear unrelated org properties unless scoped to managed keys.
 
-  - id: SORO-002
-    title: >-
-      Replace external git subprocess shellouts in soro-sdk sync with pure-Rust
-      soro-git
-    scope: crates/sdk, crates/git
-    outcome: >-
-      Local and HTTPS sync, checkout, fast-forward merge, ref inspection, and live
-      branch probing run in pure Rust through gix and ctl-git without requiring an
-      external git binary.
-    blocked_by: []
-    acceptance:
-      - All 10 .program("git") call sites in crates/sdk/src/ops/sync.rs (fetch --prune, remote set-head, checkout, merge --ff-only, symbolic-ref, ls-remote, rev-parse) are replaced for local and HTTPS remotes by pure-Rust soro-git and gix operations.
-      - Live branch tip probing in soro check uses soro_git::discover_upload_refs over Smart HTTP info/refs for HTTPS remotes instead of shelling out to git ls-remote.
-      - Integration tests pass in a hermetic environment with git removed from PATH for local bare and HTTPS wiremock remotes.
-    notes:
-      - 2026-12-30 03:35, P0 audit finding, crates/sdk/src/ops/sync.rs invokes .program("git") at 10 sites (lines 159, 179, 231, 261, 277, 295, 319, 342, 383, 518), violating the pure-Rust gix and ctl-git architecture.
-
   - id: SORO-003
     title: >-
       Wire soro-daemon warm cache into CLI and implement refresh_secs background
@@ -49,7 +32,6 @@ queue:
       the Unix socket.
     blocked_by:
       - SORO-001
-      - SORO-002
     acceptance:
       - BoundDaemon::serve runs an event-driven refresh worker governed by DaemonConfig.refresh_secs with bounded concurrency and zero idle CPU spin when disabled or when no catalogs are registered.
       - soro status, soro check, and soro sync consult a running daemon via GetWarmEntry and PrePushCheck when available, populate cache entries via PutWarmEntry after live probes, and fall back cleanly when no daemon socket is present.
@@ -65,7 +47,6 @@ queue:
       remotes sync and rate-limit per host cleanly.
     blocked_by:
       - SORO-001
-      - SORO-002
     acceptance:
       - upstream_host extracts the host from both scheme URLs and SCP-style git@host:owner/repo.git URLs so per-host concurrency caps apply to SSH remotes.
       - Mirror sync probes non-GitHub HTTPS remotes including GitLab repositories and .wiki.git repositories via Smart HTTP info/refs without failing on GitHub-only GraphQL queries.
@@ -168,7 +149,6 @@ queue:
       500-line soft file limit, and follows the declarative Rust rubric.
     blocked_by:
       - SORO-001
-      - SORO-002
       - SORO-006
     acceptance:
       - mise run lint:patterns reports zero warnings across the workspace, migrating crates/cli/src/presentation.rs to ctl-core doc! and text! macros and removing no-manual-field-projection-warn, no-early-return-ladder-warn, and no-long-if-else-chain diagnostics.
@@ -188,7 +168,6 @@ queue:
       ready for workspace and mirror cutover.
     blocked_by:
       - SORO-001
-      - SORO-002
       - SORO-003
       - SORO-004
       - SORO-005
@@ -204,7 +183,23 @@ queue:
       - A rehearsal against representative three-level workspace and multi-forge mirror catalogs passes check, dry-run sync, task fan-out, and release verification with zero regressions.
     notes:
       - 2026-12-30 03:35, Final pre-cutover readiness gate before global tool installation and migrating live workspace and mirror repositories.
-archive: []
+archive:
+  - id: SORO-002
+    title: >-
+      Replace external git subprocess shellouts in soro-sdk sync with pure-Rust
+      soro-git
+    scope: crates/sdk, crates/git
+    outcome: >-
+      Local and HTTPS sync, checkout, fast-forward merge, ref inspection, and live
+      branch probing run in pure Rust through gix and ctl-git without requiring an
+      external git binary.
+    notes:
+      - 2026-12-30 03:35, P0 audit finding, crates/sdk/src/ops/sync.rs invokes .program("git") at 10 sites (lines 159, 179, 231, 261, 277, 295, 319, 342, 383, 518), violating the pure-Rust gix and ctl-git architecture.
+    completed: 2026-12-30T04:14:27
+    evidence:
+      - Replaced all 10 git subprocess calls in crates/sdk/src/ops/sync.rs with pure-Rust soro-git fetch, packfile v2/delta unpacking, worktree checkout, and Smart HTTP ref discovery
+      - Added hermetic local, Smart HTTP wiremock delta, and empty-PATH CLI sync/check tests
+    disposition: completed
 horizon:
   - id: SORO-013
     title: Evaluate pure-Rust SSH transport to drop the remaining SSH git fallback
